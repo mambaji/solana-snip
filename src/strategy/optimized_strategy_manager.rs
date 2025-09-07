@@ -78,7 +78,8 @@ impl OptimizedStrategyManager {
             max_concurrent_strategies,
             token_filter,
             compute_budget_manager,
-            None  // 默认不启用钱包监控
+            None,  // 默认不启用钱包监控
+            blockhash_cache,
         )
     }
     
@@ -90,6 +91,7 @@ impl OptimizedStrategyManager {
         token_filter: OptimizedTokenFilter,
         compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
         wallet_monitoring_config: Option<(StreamShyftConfig, Pubkey)>, // 新增参数：(配置, 钱包地址)
+        blockhash_cache: Option<Arc<BlockhashCache>>, // 区块哈希缓存参数
     ) -> Arc<Self> {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
         
