@@ -3,7 +3,7 @@
 
 [general]
 default_slippage_bps = 300
-max_slippage_bps = 1000
+max_slippage_bps = 10000
 default_max_retries = 3
 retry_base_delay_ms = 1000
 network_timeout_ms = 30000
@@ -142,3 +142,10 @@ file_enabled = true
 console_enabled = true
 max_file_size_mb = 100
 max_files = 10
+
+# Wallet transaction monitoring configuration
+[wallet_monitoring]
+enabled = true
+wallet_address = "GrFqNyRtKoHdGAUfZTS3oRMZJeGxrbAt1hyyDJD5YN8S"
+commitment_level = "confirmed"
+timeout_seconds = 60

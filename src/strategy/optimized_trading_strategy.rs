@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
+use std::str::FromStr;
 
 use crate::processors::TokenEvent;
 use crate::executor::ExecutionResult;
+use crate::streams::wallet::WalletTransactionEvent;
 use super::{TradeSignal, SignalPriority, StrategyConfig};
 
 /// 优化后的策略状态 - 使用原子操作，无锁访问
@@ -611,71 +613,6 @@ impl OptimizedTradingStrategy {
         Ok(())
     }
 
-    /// 接收交易执行结果事件 - 优化版本
-    pub async fn handle_execution_result(&self, result: &ExecutionResult, is_buy: bool, sol_amount: u64, token_amount: u64) -> Result<()> {
-        info!("📨 优化策略 {} 接收到交易执行结果", self.id);
-        info!("   📝 签名: {}", result.signature);
-        info!("   ✅ 成功: {}", result.success);
-        info!("   📊 交易类型: {}", if is_buy { "买入" } else { "卖出" });
-
-        self.performance_stats.execution_results_handled.fetch_add(1, Ordering::Relaxed);
-        self.performance_stats.lock_free_operations.fetch_add(1, Ordering::Relaxed);
-
-        if !result.success {
-            warn!("❌ 交易执行失败，策略进入错误状态");
-            self.status.store(OptimizedStrategyStatus::Error as u8, Ordering::Release);
-            self.performance_stats.state_changes.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        // 使用原子操作更新仓位信息
-        if is_buy {
-            self.position.record_buy_atomic(sol_amount, token_amount, result);
-            
-            // 记录买入完成时间
-            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-            self.buy_completed_at_ms.store(now_ms, Ordering::Release);
-            
-            info!("✅ 优化版买入交易完成，开始计时持仓时长");
-        } else {
-            self.position.record_sell_atomic(sol_amount, token_amount, result);
-            
-            info!("✅ 优化版卖出交易完成");
-            
-            // 🔧 改进：更精确的平仓检查逻辑
-            let remaining_tokens = self.position.token_amount.load(Ordering::Acquire);
-            let position_status = self.position.get_status_snapshot();
-            
-            info!("📊 卖出后仓位检查: 剩余代币={}, 状态={:?}", remaining_tokens, position_status);
-            
-            // 如果完全平仓或仓位已关闭，策略可以结束
-            if remaining_tokens == 0 || matches!(position_status, OptimizedPositionStatus::Closed) {
-                info!("🎯 仓位已完全平仓，优化策略即将结束");
-                
-                // 异步触发策略停止
-                let notifier = {
-                    let notifier_lock = self.strategy_stop_notifier.lock().await;
-                    notifier_lock.clone()
-                };
-                let strategy_handle = OptimizedStrategyStopHandle {
-                    mint: self.mint,
-                    status: self.status.clone(),
-                    cancel_sender: self.cancel_sender.clone(),
-                    strategy_stop_notifier: notifier,
-                };
-                
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await; // 等待2秒后自动停止
-                    strategy_handle.trigger_stop().await;
-                });
-            } else {
-                info!("📊 仍有部分仓位剩余: {} tokens", remaining_tokens);
-            }
-        }
-
-        Ok(())
-    }
-
     /// 接收代币事件 (用于价格监控等) - 优化版本
     pub async fn handle_token_event(&self, event: &TokenEvent) -> Result<()> {
         // 只处理与本策略代币相关的事件
@@ -700,6 +637,134 @@ impl OptimizedTradingStrategy {
         // 例如：如果检测到大额卖出，可能触发紧急卖出
         // 由于是无锁架构，可以高频处理这类事件
         
+        Ok(())
+    }
+
+    /// 🆕 处理钱包交易事件 - 用于更新token数量和判断交易状态
+    pub async fn handle_wallet_transaction_event(&self, event: WalletTransactionEvent) -> Result<()> {
+        info!("💫 策略 {} 收到钱包交易事件: {} | SOL变化: {}, Token变化: {}", 
+              self.id,
+              match event.instruction_type {
+                  crate::streams::wallet::WalletInstructionType::Buy => "BUY",
+                  crate::streams::wallet::WalletInstructionType::Sell => "SELL", 
+                  crate::streams::wallet::WalletInstructionType::Unknown => "UNKNOWN",
+              },
+              event.sol_change,
+              event.token_change);
+
+        self.performance_stats.events_processed.fetch_add(1, Ordering::Relaxed);
+        self.performance_stats.lock_free_operations.fetch_add(1, Ordering::Relaxed);
+
+        // 根据交易类型更新策略状态和仓位信息
+        match event.instruction_type {
+            crate::streams::wallet::WalletInstructionType::Buy => {
+                if event.token_change > 0 {
+                    // 买入成功，更新token数量
+                    let token_amount = event.token_change as u64;
+                    let sol_amount = event.sol_change.abs() as u64;
+                    
+                    info!("✅ 买入交易确认 - Token获得: {}, SOL花费: {}", token_amount, sol_amount);
+                    
+                    // 🔧 改进：使用完整的原子操作更新仓位信息
+                    // 注意：钱包事件没有费用信息，所以费用设为0
+                    let mock_execution_result = crate::executor::ExecutionResult {
+                        signature: solana_sdk::signature::Signature::from_str(&event.signature).unwrap_or_default(),
+                        strategy_used: crate::executor::traits::ExecutionStrategy::ZeroSlot { 
+                            tip_lamports: 0, 
+                            region: "wallet_event".to_string() 
+                        },
+                        actual_fee_paid: 0, // 钱包事件中没有费用信息
+                        execution_latency_ms: 0,
+                        confirmation_status: "wallet_confirmed".to_string(),
+                        success: true,
+                        metadata: std::collections::HashMap::new(),
+                    };
+                    
+                    // 使用原子操作记录买入 - 保持与原有逻辑一致
+                    self.position.record_buy_atomic(sol_amount, token_amount, &mock_execution_result);
+                    
+                    // 记录买入完成时间
+                    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                    self.buy_completed_at_ms.store(now_ms, Ordering::Release);
+                    
+                    info!("📈 仓位状态已更新为持仓中，开始计算持仓时间");
+                } else {
+                    // 买入失败或异常情况
+                    warn!("⚠️ 买入交易事件异常: Token变化 <= 0");
+                    self.status.store(OptimizedStrategyStatus::Error as u8, Ordering::Release);
+                }
+            },
+            crate::streams::wallet::WalletInstructionType::Sell => {
+                if event.token_change < 0 {
+                    // 卖出成功
+                    let token_sold = event.token_change.abs() as u64;
+                    let sol_received = event.sol_change.abs() as u64;
+                    
+                    info!("✅ 卖出交易确认 - Token卖出: {}, SOL收到: {}", token_sold, sol_received);
+                    
+                    // 🔧 改进：使用完整的原子操作更新仓位信息
+                    let mock_execution_result = crate::executor::ExecutionResult {
+                        signature: solana_sdk::signature::Signature::from_str(&event.signature).unwrap_or_default(),
+                        strategy_used: crate::executor::traits::ExecutionStrategy::ZeroSlot { 
+                            tip_lamports: 0, 
+                            region: "wallet_event".to_string() 
+                        },
+                        actual_fee_paid: 0, // 钱包事件中没有费用信息
+                        execution_latency_ms: 0,
+                        confirmation_status: "wallet_confirmed".to_string(),
+                        success: true,
+                        metadata: std::collections::HashMap::new(),
+                    };
+                    
+                    // 使用原子操作记录卖出 - 保持与原有逻辑一致
+                    self.position.record_sell_atomic(sol_received, token_sold, &mock_execution_result);
+                    
+                    info!("✅ 卖出交易完成");
+                    
+                    // 🔧 保持与原有逻辑一致：检查是否完全平仓
+                    let remaining_tokens = self.position.token_amount.load(Ordering::Acquire);
+                    let position_status = self.position.get_status_snapshot();
+                    
+                    info!("📊 卖出后仓位检查: 剩余代币={}, 状态={:?}", remaining_tokens, position_status);
+                    
+                    // 如果完全平仓或仓位已关闭，策略可以结束
+                    if remaining_tokens == 0 || matches!(position_status, OptimizedPositionStatus::Closed) {
+                        info!("🎯 仓位已完全平仓，优化策略即将结束");
+                        
+                        // 异步触发策略停止 - 与原有逻辑保持一致
+                        let notifier = {
+                            let notifier_lock = self.strategy_stop_notifier.lock().await;
+                            notifier_lock.clone()
+                        };
+                        let strategy_handle = OptimizedStrategyStopHandle {
+                            mint: self.mint,
+                            status: self.status.clone(),
+                            cancel_sender: self.cancel_sender.clone(),
+                            strategy_stop_notifier: notifier,
+                        };
+                        
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await; // 等待2秒后自动停止
+                            strategy_handle.trigger_stop().await;
+                        });
+                    } else {
+                        info!("📊 仍有部分仓位剩余: {} tokens", remaining_tokens);
+                    }
+                } else {
+                    // 卖出失败或异常情况
+                    warn!("⚠️ 卖出交易事件异常: Token变化 >= 0");
+                    self.status.store(OptimizedStrategyStatus::Error as u8, Ordering::Release);
+                }
+            },
+            crate::streams::wallet::WalletInstructionType::Unknown => {
+                warn!("⚠️ 收到未知类型的钱包交易事件，跳过处理");
+            }
+        }
+
+        // 更新最后交易时间 - 保持原有逻辑
+        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        self.position.last_trade_at_ms.store(now_ms, Ordering::Release);
+
         Ok(())
     }
 

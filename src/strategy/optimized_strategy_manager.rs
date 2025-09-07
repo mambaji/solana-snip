@@ -1,18 +1,18 @@
 use anyhow::Result;
 use dashmap::DashMap;
 use log::{info, warn, error};
-use solana_sdk::{pubkey::Pubkey, signature::Signature, signer::Signer};
+use solana_sdk::{pubkey::Pubkey, signer::Signer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::str::FromStr;
 use tokio::sync::mpsc;
 
 use crate::processors::TokenEvent;
-use crate::executor::ExecutionResult;
 use crate::executor::optimized_executor_manager::OptimizedExecutorManager;
 use crate::executor::traits::TransactionExecutor;
 use crate::executor::compute_budget::{DynamicComputeBudgetManager, ComputeBudgetTier};
 use crate::utils::TokenBalanceClient;
+use crate::streams::wallet::{WalletTransactionStream, WalletTransactionEvent};
+use crate::config::StreamShyftConfig;
 use super::optimized_token_filter::OptimizedTokenFilter;
 use super::StrategyConfig;
 use super::{TradeSignal, TradeSignalType};
@@ -53,6 +53,9 @@ pub struct OptimizedStrategyManager {
     
     /// 🔧 修复：策略停止通知发送器 - 用于接收策略自动停止通知
     strategy_stop_sender: mpsc::UnboundedSender<Pubkey>,
+    
+    /// 🆕 钱包交易监控流（可选）
+    wallet_transaction_stream: Option<Arc<WalletTransactionStream>>,
 }
 
 impl OptimizedStrategyManager {
@@ -63,6 +66,25 @@ impl OptimizedStrategyManager {
         max_concurrent_strategies: Option<usize>,
         token_filter: OptimizedTokenFilter,
         compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>, // 🆕 新增参数
+    ) -> Arc<Self> {
+        Self::new_with_wallet_monitoring(
+            executor_manager,
+            default_config, 
+            max_concurrent_strategies,
+            token_filter,
+            compute_budget_manager,
+            None  // 默认不启用钱包监控
+        )
+    }
+    
+    /// 创建带钱包监控的优化策略管理器
+    pub fn new_with_wallet_monitoring(
+        executor_manager: Option<Arc<OptimizedExecutorManager>>,
+        default_config: Option<StrategyConfig>,
+        max_concurrent_strategies: Option<usize>,
+        token_filter: OptimizedTokenFilter,
+        compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
+        wallet_monitoring_config: Option<(StreamShyftConfig, Pubkey)>, // 新增参数：(配置, 钱包地址)
     ) -> Arc<Self> {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
         
@@ -91,6 +113,15 @@ impl OptimizedStrategyManager {
             warn!("⚠️ 未提供计算预算管理器，将使用默认预算设置");
         }
         
+        // 🆕 创建钱包交易监控流（如果配置了）
+        let wallet_transaction_stream = if let Some((config, wallet_address)) = wallet_monitoring_config {
+            info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
+            Some(Arc::new(WalletTransactionStream::new(config, wallet_address)))
+        } else {
+            info!("⚠️ 未启用钱包交易监控");
+            None
+        };
+        
         let manager = Arc::new(Self {
             strategies: Arc::new(DashMap::new()),
             strategy_count: Arc::new(AtomicUsize::new(0)),
@@ -101,6 +132,7 @@ impl OptimizedStrategyManager {
             token_balance_client,
             compute_budget_manager, // 🆕 设置计算预算管理器
             strategy_stop_sender: strategy_stop_tx, // 🔧 修复：设置策略停止通知发送器
+            wallet_transaction_stream, // 🆕 设置钱包监控流
         });
         
         // 启动信号处理循环
@@ -134,6 +166,24 @@ impl OptimizedStrategyManager {
             }
             info!("🔚 策略停止通知处理循环已结束");
         });
+        
+        // 🆕 启动钱包交易监控（如果启用）
+        if let Some(ref wallet_stream) = manager.wallet_transaction_stream {
+            let wallet_stream_clone = Arc::clone(wallet_stream);
+            let manager_clone_for_wallet = manager.clone();
+            tokio::spawn(async move {
+                info!("🔄 启动钱包交易监控流");
+                if let Err(e) = wallet_stream_clone.start_streaming(move |event| {
+                    // 处理钱包交易事件
+                    if let Err(e) = manager_clone_for_wallet.handle_wallet_transaction_event(event) {
+                        error!("❌ 处理钱包交易事件失败: {}", e);
+                    }
+                    Ok(())
+                }).await {
+                    error!("❌ 钱包交易监控流失败: {}", e);
+                }
+            });
+        }
         
         manager
     }
@@ -189,6 +239,11 @@ impl OptimizedStrategyManager {
     /// 停止特定代币的策略 - 优化版本
     pub async fn stop_strategy(&self, mint: &Pubkey) -> Result<()> {
         if let Some((_, strategy_arc)) = self.strategies.remove(mint) {
+            // 取消注册钱包监控
+            if let Err(e) = self.unregister_mint_monitoring(mint).await {
+                warn!("⚠️ 取消注册mint钱包监控失败: {}", e);
+            }
+
             // 原子减少计数器
             self.strategy_count.fetch_sub(1, Ordering::Release);
             
@@ -352,7 +407,6 @@ impl OptimizedStrategyManager {
         }
     }
 
-    /// 🔧 新增：创建带价格和创建者信息的策略
     pub async fn create_strategy_for_token(
         &self,
         mint: Pubkey,
@@ -402,11 +456,17 @@ impl OptimizedStrategyManager {
         // 🔧 修复：为策略设置停止通知发送器
         strategy.set_strategy_stop_notifier(self.strategy_stop_sender.clone()).await;
 
+        // 🆕 注册到钱包监控
+        let strategy_arc = Arc::new(strategy);
+        if let Err(e) = self.register_mint_for_monitoring(mint, strategy_arc.clone()).await {
+            warn!("⚠️ 注册mint到钱包监控失败: {}", e);
+        }
+
         // 启动策略
-        strategy.run().await?;
+        strategy_arc.run().await?;
 
         // 原子性地添加策略
-        match self.strategies.insert(mint, Arc::new(strategy)) {
+        match self.strategies.insert(mint, strategy_arc) {
             Some(_existing) => {
                 warn!("⚠️ 覆盖已存在的策略: {:?}", mint);
                 info!("✅ 优化策略 {} 已更新并启动", strategy_id);
@@ -463,11 +523,17 @@ impl OptimizedStrategyManager {
         // 🔧 修复：为策略设置停止通知发送器
         strategy.set_strategy_stop_notifier(self.strategy_stop_sender.clone()).await;
 
+        // 🆕 注册到钱包监控
+        let strategy_arc = Arc::new(strategy);
+        if let Err(e) = self.register_mint_for_monitoring(mint, strategy_arc.clone()).await {
+            warn!("⚠️ 注册mint到钱包监控失败: {}", e);
+        }
+
         // 启动策略
-        strategy.run().await?;
+        strategy_arc.run().await?;
 
         // 原子性地添加策略
-        match self.strategies.insert(mint, Arc::new(strategy)) {
+        match self.strategies.insert(mint, strategy_arc) {
             Some(_existing) => {
                 warn!("⚠️ 覆盖已存在的策略: {:?}", mint);
                 info!("✅ 优化策略 {} 已更新并启动", strategy_id);
@@ -537,7 +603,7 @@ impl OptimizedStrategyManager {
     pub async fn process_trade_signal(
         signal: TradeSignal,
         executor_manager: Option<Arc<OptimizedExecutorManager>>,
-        strategy_manager: Option<Arc<OptimizedStrategyManager>>,
+        _strategy_manager: Option<Arc<OptimizedStrategyManager>>,
     ) -> Result<()> {
         info!("📨 处理优化交易信号: {:?} - {}", signal.signal_type, signal.reason);
         info!("   🪙 代币: {}", signal.mint);
@@ -565,7 +631,7 @@ impl OptimizedStrategyManager {
         // 执行交易
         let trade_params = signal.to_trade_params();
         let execution_strategy = executor.create_executor();
-        let is_buy = matches!(signal.signal_type, TradeSignalType::Buy);
+        let _is_buy = matches!(signal.signal_type, TradeSignalType::Buy);
 
         match executor.execute_trade(trade_params, execution_strategy).await {
             Ok(result) => {
@@ -573,40 +639,7 @@ impl OptimizedStrategyManager {
                 info!("   📝 签名: {}", result.signature);
                 info!("   💸 费用: {} lamports", result.actual_fee_paid);
                 info!("   ⏱️ 延迟: {}ms", result.execution_latency_ms);
-
-                // 将交易结果反馈给对应的策略
-                if let Some(strategy_manager) = strategy_manager {
-                    let token_amount = if is_buy {
-                        // 🔧 重构：移除固定汇率回退，强制使用真实数据
-                        match strategy_manager.get_token_amount_from_buy_result(&result, &signal.mint, &executor).await {
-                            Ok(actual_tokens) => {
-                                info!("✅ 获取实际代币数量成功: {} tokens", actual_tokens);
-                                actual_tokens
-                            }
-                            Err(e) => {
-                                error!("❌ 获取实际代币数量失败: {}", e);
-                                error!("   💡 建议检查余额客户端配置或钱包私钥设置");
-                                // 🔧 简化：交易成功但无法确认代币数量，记录警告并使用0
-                                // 策略层面会根据实际情况处理这种状态
-                                warn!("   ⚠️ 使用0作为代币数量，请注意检查实际交易结果");
-                                0
-                            }
-                        }
-                    } else {
-                        // 卖出交易：直接使用信号中的代币数量
-                        signal.token_amount.unwrap_or(0)
-                    };
-
-                    if let Err(e) = strategy_manager.handle_execution_result(
-                        &result, 
-                        &signal.mint, 
-                        is_buy, 
-                        signal.sol_amount, 
-                        token_amount
-                    ).await {
-                        error!("❌ 策略处理执行结果失败: {}", e);
-                    }
-                }
+                // 🔧 移除交易结果反馈逻辑 - 现在使用钱包交易监听来进行通知
             }
             Err(e) => {
                 error!("❌ 优化交易信号执行失败: {}", e);
@@ -616,26 +649,8 @@ impl OptimizedStrategyManager {
         Ok(())
     }
 
-    /// 处理交易执行结果 - 优化版本
-    pub async fn handle_execution_result(
-        &self, 
-        result: &ExecutionResult, 
-        mint: &Pubkey, 
-        is_buy: bool, 
-        sol_amount: u64, 
-        token_amount: u64
-    ) -> Result<()> {
-        if let Some(strategy_arc) = self.strategies.get(mint) {
-            if let Err(e) = strategy_arc.handle_execution_result(result, is_buy, sol_amount, token_amount).await {
-                error!("❌ 策略处理执行结果失败: {}", e);
-            }
-            info!("📊 执行结果已转发给优化策略: mint={}", mint);
-        } else {
-            warn!("⚠️ 收到交易结果，但未找到对应的优化策略: {}", mint);
-        }
-
-        Ok(())
-    }
+    /// 🔧 重构：简化代码，移除不再需要的执行结果处理方法
+    /// 现在使用钱包交易监听来直接通知策略，不再需要通过执行结果反馈
 
     /// 停止所有策略 - 优化版本
     pub async fn stop_all_strategies(&self) -> Result<()> {
@@ -654,6 +669,13 @@ impl OptimizedStrategyManager {
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect();
 
+        // 先取消所有钱包监控注册
+        for (mint, _) in &strategies_to_stop {
+            if let Err(e) = self.unregister_mint_monitoring(mint).await {
+                warn!("⚠️ 取消注册mint钱包监控失败: {}", e);
+            }
+        }
+
         // 清空策略映射
         self.strategies.clear();
         self.strategy_count.store(0, Ordering::Release);
@@ -664,6 +686,7 @@ impl OptimizedStrategyManager {
         for (mint, strategy_arc) in strategies_to_stop {
             let stop_task = tokio::spawn(async move {
                 info!("⏹️ 停止优化策略: mint={}", mint);
+                
                 if let Err(e) = strategy_arc.stop().await {
                     error!("❌ 停止策略失败: {}", e);
                 }
@@ -713,30 +736,57 @@ impl OptimizedStrategyManager {
         None
     }
 
-    /// 🔧 重构：简化代币数量获取，移除固定汇率回退
-    /// 现在所有价格信息都来自真实的链上数据，不再需要估算回退
-    async fn get_token_amount_from_buy_result(
-        &self, 
-        result: &ExecutionResult, 
-        mint: &Pubkey, 
-        executor: &Arc<OptimizedExecutorManager>
-    ) -> Result<u64> {
-        // 优先从余额客户端获取真实数量
-        if let Some(balance_client) = &self.token_balance_client {
-            if let Some(wallet_pubkey) = self.get_wallet_pubkey(executor).await {
-                info!("🔍 查询买入交易的实际代币数量...");
-                return balance_client.get_tokens_acquired_from_buy_transaction(
-                    &Signature::from_str(&result.signature.to_string()).unwrap_or_default(),
-                    mint,
-                    &wallet_pubkey,
-                ).await.map_err(|e| anyhow::anyhow!("余额查询失败: {}", e));
-            }
+    /// 🆕 注册mint到钱包监控
+    pub async fn register_mint_for_monitoring(&self, mint: Pubkey, strategy: Arc<OptimizedTradingStrategy>) -> Result<()> {
+        if let Some(ref wallet_stream) = self.wallet_transaction_stream {
+            wallet_stream.register_mint(mint, strategy).await;
+            info!("✅ mint {} 已注册到钱包监控", mint);
+        } else {
+            warn!("⚠️ 钱包监控未启用，无法注册mint: {}", mint);
         }
-        
-        // ❌ 移除了固定汇率估算回退逻辑
-        // 现在如果无法获取真实数量，直接返回错误，强制使用真实价格
-        Err(anyhow::anyhow!("余额客户端不可用或钱包公钥获取失败，无法确定真实代币数量"))
+        Ok(())
     }
+
+    /// 🆕 取消mint的钱包监控
+    pub async fn unregister_mint_monitoring(&self, mint: &Pubkey) -> Result<()> {
+        if let Some(ref wallet_stream) = self.wallet_transaction_stream {
+            wallet_stream.unregister_mint(mint).await;
+            info!("✅ mint {} 已从钱包监控中移除", mint);
+        }
+        Ok(())
+    }
+
+    /// 🆕 处理钱包交易事件 - 直接处理，不转换为TokenEvent
+    pub fn handle_wallet_transaction_event(&self, event: WalletTransactionEvent) -> Result<()> {
+        let mint = event.mint;
+        
+        info!("💫 收到钱包交易事件: {} | {} | SOL变化: {}, Token变化: {}", 
+              match event.instruction_type {
+                  crate::streams::wallet::WalletInstructionType::Buy => "BUY",
+                  crate::streams::wallet::WalletInstructionType::Sell => "SELL",
+                  crate::streams::wallet::WalletInstructionType::Unknown => "UNKNOWN",
+              },
+              mint,
+              event.sol_change,
+              event.token_change);
+
+        // 查找对应的策略
+        if let Some(strategy) = self.strategies.get(&mint) {
+            // 直接将钱包交易事件传递给策略，用于更新token数量和判断交易状态
+            let strategy_clone = strategy.clone();
+            let event_clone = event.clone();
+            tokio::spawn(async move {
+                if let Err(e) = strategy_clone.handle_wallet_transaction_event(event_clone).await {
+                    error!("❌ 策略处理钱包交易事件失败: {}", e);
+                }
+            });
+        } else {
+            info!("📝 没有找到mint {} 对应的活跃策略", mint);
+        }
+
+        Ok(())
+    }
+
 }
 
 /// 优化的策略管理器统计信息

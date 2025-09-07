@@ -45,6 +45,8 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub compute_budget: Option<ComputeBudgetConfigFromFile>,
+    #[serde(default)]
+    pub wallet_monitoring: Option<WalletMonitoringConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +186,14 @@ pub struct LoggingConfig {
     pub max_files: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletMonitoringConfig {
+    pub enabled: bool,
+    pub wallet_address: String,
+    pub commitment_level: String,
+    pub timeout_seconds: u64,
+}
+
 impl AppConfig {
     pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ExecutionError> {
         let content = std::fs::read_to_string(path)
@@ -225,6 +235,19 @@ impl AppConfig {
         
         if let Ok(verbose) = std::env::var("VERBOSE_LOGGING") {
             self.general.verbose_logging = verbose.to_lowercase() == "true";
+        }
+        
+        // 钱包监控配置环境变量覆盖
+        if let Ok(enabled) = std::env::var("WALLET_MONITORING_ENABLED") {
+            if let Some(ref mut wallet_config) = self.wallet_monitoring {
+                wallet_config.enabled = enabled.to_lowercase() == "true";
+            }
+        }
+        
+        if let Ok(address) = std::env::var("WALLET_MONITORING_ADDRESS") {
+            if let Some(ref mut wallet_config) = self.wallet_monitoring {
+                wallet_config.wallet_address = address;
+            }
         }
 
         Ok(())
@@ -467,6 +490,12 @@ impl Default for AppConfig {
                 max_files: 10,
             },
             compute_budget: None,
+            wallet_monitoring: Some(WalletMonitoringConfig {
+                enabled: false,
+                wallet_address: "Your-Wallet-Address-Here".to_string(),
+                commitment_level: "confirmed".to_string(),
+                timeout_seconds: 60,
+            }),
         }
     }
 }

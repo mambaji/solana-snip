@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use log::{info, warn, error};
 use std::sync::Arc;
+use solana_sdk::pubkey::Pubkey;
 
 // Import from library - 优化版组件
 use solana_spining::{
@@ -488,12 +489,37 @@ async fn run_pumpfun_stream(
     
     let strategy_type = args.strategy.unwrap_or(StrategyType::Default);
     let optimized_filter = create_optimized_token_filter(&strategy_type, app_config)?;
-    let strategy_manager = OptimizedStrategyManager::new(
+    
+    // 🔧 修复：使用钱包监控配置创建策略管理器
+    let wallet_monitoring_config = if let Some(ref wallet_config) = app_config.wallet_monitoring {
+        if wallet_config.enabled {
+            let wallet_address = wallet_config.wallet_address
+                .parse::<Pubkey>()
+                .map_err(|e| anyhow::anyhow!("解析钱包地址失败: {}", e))?;
+            
+            let shyft_config = solana_spining::StreamShyftConfig::new(
+                app_config.get_shyft_grpc_endpoint(None), 
+                config_manager.get_shyft_api_key()?.to_string()
+            ).with_timeout(app_config.shyft.timeout_seconds);
+            
+            info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
+            Some((shyft_config, wallet_address))
+        } else {
+            info!("⚠️ 钱包监控已禁用");
+            None
+        }
+    } else {
+        info!("⚠️ 未配置钱包监控");
+        None
+    };
+    
+    let strategy_manager = OptimizedStrategyManager::new_with_wallet_monitoring(
         executor_manager.clone(),
         Some(strategy_config.clone()),
         Some(app_config.strategy.trading.max_positions as usize),
         optimized_filter,
         compute_budget_manager, // 🆕 传递计算预算管理器
+        wallet_monitoring_config, // 🔧 传递钱包监控配置
     );
     
     // 创建事件日志记录器
@@ -600,12 +626,37 @@ async fn run_letsbonk_stream(
     
     let strategy_type = args.strategy.unwrap_or(StrategyType::Conservative);
     let optimized_filter = create_optimized_token_filter(&strategy_type, app_config)?;
-    let strategy_manager = OptimizedStrategyManager::new(
+    
+    // 🔧 修复：使用钱包监控配置创建策略管理器
+    let wallet_monitoring_config = if let Some(ref wallet_config) = app_config.wallet_monitoring {
+        if wallet_config.enabled {
+            let wallet_address = wallet_config.wallet_address
+                .parse::<Pubkey>()
+                .map_err(|e| anyhow::anyhow!("解析钱包地址失败: {}", e))?;
+            
+            let shyft_config = solana_spining::StreamShyftConfig::new(
+                app_config.get_shyft_grpc_endpoint(None), 
+                config_manager.get_shyft_api_key()?.to_string()
+            ).with_timeout(app_config.shyft.timeout_seconds);
+            
+            info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
+            Some((shyft_config, wallet_address))
+        } else {
+            info!("⚠️ 钱包监控已禁用");
+            None
+        }
+    } else {
+        info!("⚠️ 未配置钱包监控");
+        None
+    };
+    
+    let strategy_manager = OptimizedStrategyManager::new_with_wallet_monitoring(
         executor_manager.clone(),
         Some(strategy_config.clone()),
         Some(app_config.strategy.trading.max_positions as usize),
         optimized_filter,
         compute_budget_manager, // 🆕 传递计算预算管理器
+        wallet_monitoring_config, // 🔧 传递钱包监控配置
     );
     
     // 创建事件日志记录器
