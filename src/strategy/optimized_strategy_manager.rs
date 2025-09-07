@@ -10,6 +10,7 @@ use crate::processors::TokenEvent;
 use crate::executor::optimized_executor_manager::OptimizedExecutorManager;
 use crate::executor::traits::TransactionExecutor;
 use crate::executor::compute_budget::{DynamicComputeBudgetManager, ComputeBudgetTier};
+use crate::executor::blockhash_cache::BlockhashCache;
 use crate::utils::TokenBalanceClient;
 use crate::streams::wallet::{WalletTransactionStream, WalletTransactionEvent};
 use crate::config::StreamShyftConfig;
@@ -26,6 +27,7 @@ use super::optimized_trading_strategy::{OptimizedTradingStrategy, OptimizedPosit
 /// 3. TokenFilter 变为无状态，只需要 Arc 包装
 /// 4. 细粒度的并发控制，提升吞吐量
 /// 5. 集成动态计算预算管理器
+/// 6. 集成区块哈希缓存用于区块对齐过滤
 pub struct OptimizedStrategyManager {
     /// 策略存储 - 使用 DashMap 实现无锁并发访问
     strategies: Arc<DashMap<Pubkey, Arc<OptimizedTradingStrategy>>>,
@@ -56,6 +58,8 @@ pub struct OptimizedStrategyManager {
     
     /// 🆕 钱包交易监控流（可选）
     wallet_transaction_stream: Option<Arc<WalletTransactionStream>>,
+    /// 区块哈希缓存 - 用于区块对齐过滤
+    blockhash_cache: Option<Arc<BlockhashCache>>,
 }
 
 impl OptimizedStrategyManager {
@@ -66,6 +70,7 @@ impl OptimizedStrategyManager {
         max_concurrent_strategies: Option<usize>,
         token_filter: OptimizedTokenFilter,
         compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>, // 🆕 新增参数
+        blockhash_cache: Option<Arc<BlockhashCache>>, // 区块哈希缓存参数
     ) -> Arc<Self> {
         Self::new_with_wallet_monitoring(
             executor_manager,
@@ -91,14 +96,28 @@ impl OptimizedStrategyManager {
         // 🔧 修复：创建策略停止通知通道
         let (strategy_stop_tx, mut strategy_stop_rx) = mpsc::unbounded_channel();
         
-        // 尝试创建代币余额查询客户端
+        // 尝试创建代币余额查询客户端 - 增加详细的环境检查
         let token_balance_client = match TokenBalanceClient::from_env() {
             Ok(client) => {
                 info!("✅ 代币余额查询客户端初始化成功");
+                // 验证 API 密钥和端点配置
+                if let Ok(api_key) = std::env::var("SHYFT_RPC_API_KEY")
+                    .or_else(|_| std::env::var("SHYFT_API_KEY")) {
+                    info!("   🔑 API密钥: {}...", &api_key[..8.min(api_key.len())]);
+                }
+                if let Ok(endpoint) = std::env::var("SHYFT_RPC_ENDPOINT") {
+                    info!("   🌐 RPC端点: {}", endpoint);
+                } else {
+                    info!("   🌐 RPC端点: https://rpc.ny.shyft.to (默认)");
+                }
                 Some(Arc::new(client))
             }
             Err(e) => {
                 warn!("⚠️ 代币余额查询客户端初始化失败: {}", e);
+                warn!("   💡 请检查环境变量: SHYFT_RPC_API_KEY 和 SHYFT_RPC_ENDPOINT");
+                warn!("   💡 示例设置:");
+                warn!("      export SHYFT_RPC_API_KEY=your_api_key_here");
+                warn!("      export SHYFT_RPC_ENDPOINT=https://rpc.ny.shyft.to");
                 warn!("   将使用占位值作为代币数量，可能影响策略准确性");
                 None
             }
@@ -121,6 +140,13 @@ impl OptimizedStrategyManager {
             info!("⚠️ 未启用钱包交易监控");
             None
         };
+        // 记录区块哈希缓存状态
+        if let Some(ref cache) = blockhash_cache {
+            info!("✅ 区块哈希缓存已集成到策略管理器，用于区块对齐过滤");
+            info!("   运行状态: {}", if cache.is_running() { "正在运行" } else { "未运行" });
+        } else {
+            warn!("⚠️ 未提供区块哈希缓存，将跳过区块对齐检查");
+        }
         
         let manager = Arc::new(Self {
             strategies: Arc::new(DashMap::new()),
@@ -133,6 +159,7 @@ impl OptimizedStrategyManager {
             compute_budget_manager, // 🆕 设置计算预算管理器
             strategy_stop_sender: strategy_stop_tx, // 🔧 修复：设置策略停止通知发送器
             wallet_transaction_stream, // 🆕 设置钱包监控流
+            blockhash_cache, // 设置区块哈希缓存
         });
         
         // 启动信号处理循环
@@ -268,12 +295,41 @@ impl OptimizedStrategyManager {
     /// 2. 无状态代币评估
     /// 3. 快速路径优化
     /// 4. 🔧 新增：提取真实价格信息
+    /// 5. 区块对齐过滤
     pub async fn handle_token_event(&self, event: &TokenEvent) -> Result<()> {
         let mint = if let Some(mint_str) = &event.mint {
             mint_str.parse::<Pubkey>()?
         } else {
             return Ok(()); // 没有mint信息，跳过
         };
+
+        // 🆕 区块对齐检查 - 在处理代币创建事件前进行区块对齐过滤
+        if matches!(event.transaction_type, crate::processors::TransactionType::TokenCreation) {
+            if let Some(ref blockhash_cache) = self.blockhash_cache {
+                if let Some(event_block_height) = event.block_height {
+                    match blockhash_cache.get_current_slot().await {
+                        Ok(current_slot) => {
+                            let block_diff = current_slot.saturating_sub(event_block_height);
+                            const MAX_BLOCK_DIFF: u64 = 1000; // 最大允许相差10个区块
+                            
+                            if block_diff > MAX_BLOCK_DIFF {
+                                info!("❌ 区块对齐检查失败: mint={}, 事件区块={}, 当前区块={}, 相差={} (超过{})", 
+                                      mint, event_block_height, current_slot, block_diff, MAX_BLOCK_DIFF);
+                                return Ok(()); // 跳过此事件
+                            } else {
+                                info!("✅ 区块对齐检查通过: mint={}, 事件区块={}, 当前区块={}, 相差={}", 
+                                      mint, event_block_height, current_slot, block_diff);
+                            }
+                        }
+                        Err(e) => {
+                            warn!("⚠️ 获取当前区块失败，跳过区块对齐检查: {}", e);
+                        }
+                    }
+                } else {
+                    warn!("⚠️ 事件缺少区块高度信息，跳过区块对齐检查: mint={}", mint);
+                }
+            }
+        }
 
         // 🔧 新增：从事件中提取价格信息
         let price_info = self.extract_price_from_event(event);
