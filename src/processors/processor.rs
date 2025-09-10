@@ -83,6 +83,7 @@ impl TransactionProcessor {
         txn_info: &SubscribeUpdateTransactionInfo,
         slot: u64,
         monitored_mints: &DashMap<Pubkey, Arc<OptimizedTradingStrategy>>,
+        wallet_address: Pubkey,
     ) -> Option<WalletTransactionEvent> {
         // 首先解析基础的TokenEvent
         let base_event = self.process_transaction(txn_info, slot).await?;
@@ -110,7 +111,7 @@ impl TransactionProcessor {
         debug!("发现监控中的mint交易: {}", mint_pubkey);
 
         // 解析钱包交易的详细信息
-        self.parse_wallet_transaction_details(txn_info, slot, mint_pubkey, &base_event).await
+        self.parse_wallet_transaction_details(txn_info, slot, mint_pubkey, &base_event, wallet_address).await
     }
 
     /// 解析钱包交易的详细信息
@@ -120,6 +121,7 @@ impl TransactionProcessor {
         slot: u64,
         mint: Pubkey,
         base_event: &TokenEvent,
+        wallet_address: Pubkey,
     ) -> Option<WalletTransactionEvent> {
         let meta = txn_info.meta.as_ref()?;
         let transaction = txn_info.transaction.as_ref()?;
@@ -142,15 +144,13 @@ impl TransactionProcessor {
 
         // 解析Token余额变化
         let (token_change, token_balance_before, token_balance_after) = 
-            self.parse_token_balance_changes(meta, &mint)?;
+            self.parse_token_balance_changes(meta, &mint, &wallet_address, &account_keys)?;
 
-        // 根据token数量变化判断交易类型
-        let instruction_type = if token_change > 0 {
-            WalletInstructionType::Buy   // 获得token = 买入
-        } else if token_change < 0 {
-            WalletInstructionType::Sell  // 失去token = 卖出
-        } else {
-            WalletInstructionType::Unknown
+        // 直接使用IDL解析得到的交易类型，而不是通过余额变化推断
+        let instruction_type = match base_event.transaction_type {
+            TransactionType::Buy => WalletInstructionType::Buy,
+            TransactionType::Sell => WalletInstructionType::Sell,
+            _ => WalletInstructionType::Unknown,
         };
 
         let timestamp = std::time::SystemTime::now()
@@ -197,24 +197,111 @@ impl TransactionProcessor {
         &self,
         meta: &yellowstone_grpc_proto::prelude::TransactionStatusMeta,
         mint: &Pubkey,
+        wallet_address: &Pubkey,
+        account_keys: &[Pubkey],
     ) -> Option<(i64, u64, u64)> {
         let mint_str = mint.to_string();
         
-        // 从pre_token_balances和post_token_balances中找到对应的token账户
-        let pre_token = meta.pre_token_balances.iter()
-            .find(|balance| balance.mint == mint_str)?;
+        debug!("🔍 解析Token余额变化，mint: {}", mint_str);
+        debug!("🔍 监控钱包地址: {}", wallet_address);
+        debug!("🔍 pre_token_balances数量: {}", meta.pre_token_balances.len());
+        debug!("🔍 post_token_balances数量: {}", meta.post_token_balances.len());
+        
+        // 找到所有相关mint的token账户变化
+        let pre_tokens: Vec<_> = meta.pre_token_balances.iter()
+            .filter(|balance| balance.mint == mint_str)
+            .collect();
             
-        let post_token = meta.post_token_balances.iter()
-            .find(|balance| balance.mint == mint_str)?;
+        let post_tokens: Vec<_> = meta.post_token_balances.iter()
+            .filter(|balance| balance.mint == mint_str)
+            .collect();
         
-        let pre_amount = pre_token.ui_token_amount.as_ref()?
-            .amount.parse::<u64>().ok()?;
-        let post_amount = post_token.ui_token_amount.as_ref()?
-            .amount.parse::<u64>().ok()?;
+        debug!("🔍 找到相关mint的pre_tokens: {}", pre_tokens.len());
+        debug!("🔍 找到相关mint的post_tokens: {}", post_tokens.len());
         
-        let change = post_amount as i64 - pre_amount as i64;
+        for (i, token) in pre_tokens.iter().enumerate() {
+            debug!("🔍 pre_token[{}]: account_index={}, amount={}", 
+                   i, token.account_index, 
+                   token.ui_token_amount.as_ref().map(|a| &a.amount).unwrap_or(&"None".to_string()));
+        }
         
-        Some((change, pre_amount, post_amount))
+        for (i, token) in post_tokens.iter().enumerate() {
+            debug!("🔍 post_token[{}]: account_index={}, amount={}", 
+                   i, token.account_index, 
+                   token.ui_token_amount.as_ref().map(|a| &a.amount).unwrap_or(&"None".to_string()));
+        }
+        
+        // 优先查找与监控钱包相关的token账户变化
+        // 需要通过token账户的owner来判断，但由于我们没有直接的owner信息，
+        // 我们通过检查账户索引对应的账户是否是监控钱包来推断
+        
+        // 首先尝试找到已存在的账户变化（用户卖出tokens）
+        for post_token in &post_tokens {
+            if let Some(pre_token) = pre_tokens.iter()
+                .find(|pre| pre.account_index == post_token.account_index) {
+                
+                // 检查这个token账户是否可能属于监控的钱包
+                // 通过检查owner字段或者其他方式来确定
+                let token_owner = &post_token.owner;
+                let is_wallet_owned = token_owner == &wallet_address.to_string();
+                
+                debug!("🔍 检查账户{}: owner={}, is_wallet_owned={}", 
+                       post_token.account_index, token_owner, is_wallet_owned);
+                
+                if is_wallet_owned {
+                    let pre_amount = pre_token.ui_token_amount.as_ref()?
+                        .amount.parse::<u64>().ok()?;
+                    let post_amount = post_token.ui_token_amount.as_ref()?
+                        .amount.parse::<u64>().ok()?;
+                    
+                    let change = post_amount as i64 - pre_amount as i64;
+                    
+                    debug!("🔍 监控钱包token账户余额变化: {} -> {} (变化: {})", 
+                           pre_amount, post_amount, change);
+                    
+                    return Some((change, pre_amount, post_amount));
+                }
+            }
+        }
+        
+        // 如果没有找到owner匹配的，尝试通过新创建的账户来判断（买入场景）
+        if let Some(post_token) = post_tokens.iter().find(|balance| {
+            let pre_exists = pre_tokens.iter().any(|pre| pre.account_index == balance.account_index);
+            !pre_exists // 新创建的账户
+        }) {
+            debug!("🔍 找到新创建的token账户: account_index={}", post_token.account_index);
+            
+            let post_amount = post_token.ui_token_amount.as_ref()?
+                .amount.parse::<u64>().ok()?;
+            
+            debug!("🔍 新创建账户token变化: +{}", post_amount);
+            
+            // 新创建的账户，pre_amount为0
+            let change = post_amount as i64;
+            return Some((change, 0, post_amount));
+        }
+        
+        // 如果以上都没有找到，回退到第一个有变化的账户
+        for post_token in &post_tokens {
+            if let Some(pre_token) = pre_tokens.iter()
+                .find(|pre| pre.account_index == post_token.account_index) {
+                
+                let pre_amount = pre_token.ui_token_amount.as_ref()?
+                    .amount.parse::<u64>().ok()?;
+                let post_amount = post_token.ui_token_amount.as_ref()?
+                    .amount.parse::<u64>().ok()?;
+                
+                let change = post_amount as i64 - pre_amount as i64;
+                
+                if change != 0 {
+                    debug!("🔍 回退：返回第一个有变化的账户: {}", change);
+                    return Some((change, pre_amount, post_amount));
+                }
+            }
+        }
+        
+        debug!("🔍 没有找到任何token余额变化");
+        None
     }
 }
 

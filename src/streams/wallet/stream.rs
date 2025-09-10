@@ -20,6 +20,7 @@ use yellowstone_grpc_proto::prelude::{
 };
 
 use crate::config::StreamShyftConfig;
+use crate::constant::accounts::PUMPFUN;
 use crate::processors::TransactionProcessor;
 use crate::strategy::optimized_trading_strategy::OptimizedTradingStrategy;
 use super::{WalletTransactionEvent, WalletStreamMetrics};
@@ -79,6 +80,7 @@ impl WalletTransactionStream {
             let zero_attempts = Arc::clone(&self.zero_attempts);
             let callback = Arc::clone(&callback);
             let monitored_mints = Arc::clone(&monitored_mints);
+            let wallet_address = wallet_address;
             
             async move {
                 let mut zero_attempts = zero_attempts.lock().await;
@@ -103,7 +105,7 @@ impl WalletTransactionStream {
 
                 let request = build_wallet_subscribe_request(&config, wallet_address).map_err(backoff::Error::Permanent)?;
 
-                wallet_geyser_subscribe(&mut client, request, metrics, callback, monitored_mints)
+                wallet_geyser_subscribe(&mut client, request, metrics, callback, monitored_mints, wallet_address)
                     .await
                     .map_err(backoff::Error::transient)?;
 
@@ -133,7 +135,7 @@ fn build_wallet_subscribe_request(config: &StreamShyftConfig, wallet_address: Pu
     let mut transactions = HashMap::new();
     
     transactions.insert(
-        "wallet_txs".to_string(),
+        "client".to_owned(),
         SubscribeRequestFilterTransactions {
             vote: Some(false),
             failed: Some(false),                    // 只监听成功的交易
@@ -141,7 +143,9 @@ fn build_wallet_subscribe_request(config: &StreamShyftConfig, wallet_address: Pu
             // 关键：监听包含钱包地址的所有交易
             account_include: vec![wallet_address.to_string()],
             account_exclude: vec![],
-            account_required: vec![],
+            account_required: vec![
+                PUMPFUN.to_string()
+            ],
         },
     );
 
@@ -174,6 +178,7 @@ async fn wallet_geyser_subscribe<F>(
     metrics: Arc<RwLock<WalletStreamMetrics>>,
     callback: Arc<F>,
     monitored_mints: Arc<DashMap<Pubkey, Arc<OptimizedTradingStrategy>>>,
+    wallet_address: Pubkey,
 ) -> Result<()>
 where
     F: Fn(WalletTransactionEvent) -> Result<()> + Send + Sync,
@@ -211,7 +216,8 @@ where
                         if let Some(wallet_event) = processor.process_wallet_transaction(
                             &txn_info, 
                             update.slot, 
-                            &monitored_mints
+                            &monitored_mints,
+                            wallet_address
                         ).await {
                             info!("💫 监控到相关交易 | {} | {} | Slot: {}", 
                                  match wallet_event.instruction_type {

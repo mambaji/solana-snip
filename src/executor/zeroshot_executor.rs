@@ -310,7 +310,7 @@ impl TransactionExecutor for ZeroShotExecutor {
             }
         }
 
-        if params.max_slippage_bps > 5000 { // 50% max slippage
+        if params.max_slippage_bps > 10000 { // 100% max slippage
             return Err(ExecutionError::InvalidParams("Slippage too high".to_string()));
         }
 

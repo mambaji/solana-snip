@@ -257,8 +257,8 @@ impl IdlTransactionProcessor {
                 }).collect()
             ),
             log_messages: Some(meta.log_messages.clone()),
-            pre_token_balances: None,  // 简化处理
-            post_token_balances: None, // 简化处理
+            pre_token_balances: None, // 简化处理，让钱包交易处理器直接从gRPC数据解析
+            post_token_balances: None, // 简化处理，让钱包交易处理器直接从gRPC数据解析
             rewards: None,             // 简化处理
             loaded_addresses: LoadedAddresses {
                 writable: meta.loaded_writable_addresses.iter()

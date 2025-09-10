@@ -442,10 +442,8 @@ impl TransactionBuilder {
             AccountMeta::new_readonly(token_program, false),       // 9. token_program
             AccountMeta::new_readonly(event_authority, false),     // 10. event_authority
             AccountMeta::new_readonly(PUMPFUN, false),             // 11. pump.fun program
-            AccountMeta::new(global_volume_accumulator, false),    // 12. global_volume_accumulator
-            AccountMeta::new(user_volume_accumulator, false),      // 13. user_volume_accumulator
-            AccountMeta::new_readonly(fee_config, false),          // 14. fee_config ✅ 新增
-            AccountMeta::new_readonly(fee_program, false),         // 15. fee_program ✅ 新增
+            AccountMeta::new_readonly(fee_config, false),          // 12. fee_config ✅ 新增
+            AccountMeta::new_readonly(fee_program, false),         // 13. fee_program ✅ 新增
         ])
     }
 }
