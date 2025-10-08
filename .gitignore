@@ -1,2 +1,7 @@
 /target
 .env
+run.sh
+run_binary.sh
+run_trading_tests.sh
+test_token_balance_client.sh
+/docs
