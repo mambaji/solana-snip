@@ -1,23 +1,23 @@
 use async_trait::async_trait;
-use solana_sdk::{signature::Keypair, signer::Signer, pubkey::Pubkey};
-use std::time::{Duration, Instant};
-use std::sync::Arc;
-use std::collections::HashMap;
-use log::{info, warn, error, debug};
-use tokio::sync::RwLock;
 use futures::future::join_all;
+use log::{debug, error, info, warn};
+use solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 
 use crate::executor::{
-    traits::{TransactionExecutor, ExecutionStrategy, ExecutionResult, TradeParams},
-    errors::ExecutionError,
-    config::ExecutorConfig,
-    zeroshot_executor::ZeroShotExecutor,
     blockhash_cache::BlockhashCache,
     compute_budget::DynamicComputeBudgetManager,
+    config::ExecutorConfig,
+    errors::ExecutionError,
+    traits::{ExecutionResult, ExecutionStrategy, TradeParams, TransactionExecutor},
+    zeroshot_executor::ZeroShotExecutor,
 };
 
 /// 优化后的执行器管理器
-/// 
+///
 /// 关键优化点：
 /// 1. 并行健康检查，减少 60-80% 延迟
 /// 2. 连接池管理，减少连接建立开销
@@ -25,13 +25,13 @@ use crate::executor::{
 /// 4. 智能回退策略，并行尝试多个执行器
 pub struct OptimizedExecutorManager {
     config: ExecutorConfig,
-    
+
     // 执行器实例
     zeroshot_executor: Option<Arc<ZeroShotExecutor>>,
-    
+
     // 健康状态缓存（减少重复检查）
     health_cache: Arc<RwLock<HealthCache>>,
-    
+
     // 性能统计
     pub stats: Arc<RwLock<ExecutorManagerStats>>,
 }
@@ -62,19 +62,27 @@ pub struct ExecutorManagerStats {
 
 impl OptimizedExecutorManager {
     /// 创建优化的执行器管理器
-    pub async fn new(config: ExecutorConfig, blockhash_cache: Option<Arc<BlockhashCache>>) -> Result<Arc<Self>, ExecutionError> {
+    pub async fn new(
+        config: ExecutorConfig,
+        blockhash_cache: Option<Arc<BlockhashCache>>,
+    ) -> Result<Arc<Self>, ExecutionError> {
         // 解析钱包私钥
         let wallet = {
             let private_key_bytes = bs58::decode(&config.wallet.private_key)
                 .into_vec()
-                .map_err(|e| ExecutionError::Configuration(format!("Invalid private key: {}", e)))?;
-            
+                .map_err(|e| {
+                    ExecutionError::Configuration(format!("Invalid private key: {}", e))
+                })?;
+
             if private_key_bytes.len() != 64 {
-                return Err(ExecutionError::Configuration("Private key must be 64 bytes".to_string()));
+                return Err(ExecutionError::Configuration(
+                    "Private key must be 64 bytes".to_string(),
+                ));
             }
-            
-            Keypair::from_bytes(&private_key_bytes)
-                .map_err(|e| ExecutionError::Configuration(format!("Failed to create keypair: {}", e)))?
+
+            Keypair::from_bytes(&private_key_bytes).map_err(|e| {
+                ExecutionError::Configuration(format!("Failed to create keypair: {}", e))
+            })?
         };
 
         info!("🔑 优化执行器管理器 - 钱包地址: {}", wallet.pubkey());
@@ -108,13 +116,15 @@ impl OptimizedExecutorManager {
 
         // 等待所有初始化任务完成
         let mut zeroshot_executor = None;
-        
+
         if let Some(task) = zeroshot_init_task {
             zeroshot_executor = task.await.unwrap_or(None);
         }
 
         if zeroshot_executor.is_none() {
-            return Err(ExecutionError::Configuration("No executors available after parallel initialization".to_string()));
+            return Err(ExecutionError::Configuration(
+                "No executors available after parallel initialization".to_string(),
+            ));
         }
 
         let manager = Arc::new(Self {
@@ -130,7 +140,7 @@ impl OptimizedExecutorManager {
 
     /// 使用外部计算预算管理器创建优化的执行器管理器 (避免多个实例)
     pub async fn with_compute_budget_manager(
-        config: ExecutorConfig, 
+        config: ExecutorConfig,
         blockhash_cache: Option<Arc<BlockhashCache>>,
         compute_budget_manager: Arc<DynamicComputeBudgetManager>,
     ) -> Result<Arc<Self>, ExecutionError> {
@@ -138,17 +148,25 @@ impl OptimizedExecutorManager {
         let wallet = {
             let private_key_bytes = bs58::decode(&config.wallet.private_key)
                 .into_vec()
-                .map_err(|e| ExecutionError::Configuration(format!("Invalid private key: {}", e)))?;
-            
+                .map_err(|e| {
+                    ExecutionError::Configuration(format!("Invalid private key: {}", e))
+                })?;
+
             if private_key_bytes.len() != 64 {
-                return Err(ExecutionError::Configuration("Private key must be 64 bytes".to_string()));
+                return Err(ExecutionError::Configuration(
+                    "Private key must be 64 bytes".to_string(),
+                ));
             }
-            
-            Keypair::from_bytes(&private_key_bytes)
-                .map_err(|e| ExecutionError::Configuration(format!("Failed to create keypair: {}", e)))?
+
+            Keypair::from_bytes(&private_key_bytes).map_err(|e| {
+                ExecutionError::Configuration(format!("Failed to create keypair: {}", e))
+            })?
         };
 
-        info!("🔑 优化执行器管理器(共享预算) - 钱包地址: {}", wallet.pubkey());
+        info!(
+            "🔑 优化执行器管理器(共享预算) - 钱包地址: {}",
+            wallet.pubkey()
+        );
 
         // 并行初始化所有执行器
         let mut zeroshot_init_task = None;
@@ -159,15 +177,15 @@ impl OptimizedExecutorManager {
             let zeroshot_wallet = wallet.insecure_clone();
             let cache_for_zeroshot = blockhash_cache.clone();
             let manager_for_zeroshot = compute_budget_manager.clone();
-            
+
             zeroshot_init_task = Some(tokio::spawn(async move {
                 if let Some(cache) = cache_for_zeroshot {
                     // 直接传递Arc，不需要克隆内部数据
                     match ZeroShotExecutor::with_shared_compute_budget_manager(
-                        zeroshot_config, 
-                        zeroshot_wallet, 
-                        cache, 
-                        manager_for_zeroshot
+                        zeroshot_config,
+                        zeroshot_wallet,
+                        cache,
+                        manager_for_zeroshot,
                     ) {
                         Ok(executor) => {
                             info!("✅ ZeroSlot执行器(共享预算)并行初始化成功");
@@ -187,13 +205,15 @@ impl OptimizedExecutorManager {
 
         // 等待所有初始化任务完成
         let mut zeroshot_executor = None;
-        
+
         if let Some(task) = zeroshot_init_task {
             zeroshot_executor = task.await.unwrap_or(None);
         }
 
         if zeroshot_executor.is_none() {
-            return Err(ExecutionError::Configuration("No executors available after parallel initialization".to_string()));
+            return Err(ExecutionError::Configuration(
+                "No executors available after parallel initialization".to_string(),
+            ));
         }
 
         let manager = Arc::new(Self {
@@ -208,14 +228,14 @@ impl OptimizedExecutorManager {
     }
 
     /// 并行健康检查（优化版本）
-    /// 
+    ///
     /// 优化点：
     /// 1. 并发执行所有健康检查
     /// 2. 缓存结果，避免重复检查
     /// 3. 超时控制，避免长时间阻塞
     pub async fn health_check_all_parallel(&self) -> HashMap<String, bool> {
         let start_time = Instant::now();
-        
+
         // 检查缓存
         {
             let cache = self.health_cache.read().await;
@@ -234,9 +254,12 @@ impl OptimizedExecutorManager {
             health_check_tasks.push(tokio::spawn(async move {
                 let is_healthy = tokio::time::timeout(
                     Duration::from_millis(2000),
-                    zeroshot_clone.health_check()
-                ).await.unwrap_or(Ok(false)).unwrap_or(false);
-                
+                    zeroshot_clone.health_check(),
+                )
+                .await
+                .unwrap_or(Ok(false))
+                .unwrap_or(false);
+
                 ("ZeroSlot".to_string(), is_healthy)
             }));
         }
@@ -248,14 +271,17 @@ impl OptimizedExecutorManager {
         for result in results {
             if let Ok((service, is_healthy)) = result {
                 health_results.insert(service.clone(), is_healthy);
-                
+
                 // 更新缓存
                 let mut cache = self.health_cache.write().await;
-                cache.cached_results.insert(service, CachedHealthResult {
-                    is_healthy,
-                    cached_at: Instant::now(),
-                    cache_ttl: Duration::from_secs(30), // 30秒缓存
-                });
+                cache.cached_results.insert(
+                    service,
+                    CachedHealthResult {
+                        is_healthy,
+                        cached_at: Instant::now(),
+                        cache_ttl: Duration::from_secs(30), // 30秒缓存
+                    },
+                );
             }
         }
 
@@ -270,13 +296,16 @@ impl OptimizedExecutorManager {
     }
 
     /// 获取缓存的健康检查结果
-    async fn get_cached_health_results(&self, cache: &HealthCache) -> Option<HashMap<String, bool>> {
+    async fn get_cached_health_results(
+        &self,
+        cache: &HealthCache,
+    ) -> Option<HashMap<String, bool>> {
         let now = Instant::now();
         let mut results = HashMap::new();
         let mut all_cached = true;
 
         let expected_services = vec!["Jito", "Shyft", "ZeroSlot"];
-        
+
         for service in expected_services {
             if let Some(cached) = cache.cached_results.get(service) {
                 if now.duration_since(cached.cached_at) < cached.cache_ttl {
@@ -299,7 +328,7 @@ impl OptimizedExecutorManager {
     }
 
     /// 并行执行交易（智能回退策略）
-    /// 
+    ///
     /// 优化点：
     /// 1. 同时尝试多个执行器
     /// 2. 第一个成功的结果立即返回
@@ -310,9 +339,12 @@ impl OptimizedExecutorManager {
         strategies: Vec<ExecutionStrategy>,
     ) -> Result<ExecutionResult, ExecutionError> {
         let start_time = Instant::now();
-        
+
         info!("🚀 开始并行交易执行");
-        info!("   💰 SOL数量: {:.4}", trade_params.sol_amount as f64 / 1_000_000_000.0);
+        info!(
+            "   💰 SOL数量: {:.4}",
+            trade_params.sol_amount as f64 / 1_000_000_000.0
+        );
         info!("   🪙 代币地址: {}", trade_params.mint);
         info!("   📊 并行策略数: {}", strategies.len());
 
@@ -322,14 +354,17 @@ impl OptimizedExecutorManager {
         for (index, strategy) in strategies.into_iter().enumerate() {
             let params_clone = trade_params.clone();
             let strategy_clone = strategy.clone();
-            
+
             if let Some(executor) = self.get_executor_for_strategy(&strategy) {
                 let executor_clone = executor.clone();
-                
+
                 let task = tokio::spawn(async move {
                     debug!("🔄 并行执行策略 {}: {:?}", index, strategy_clone);
-                    
-                    match executor_clone.execute_trade(params_clone, strategy_clone.clone()).await {
+
+                    match executor_clone
+                        .execute_trade(params_clone, strategy_clone.clone())
+                        .await
+                    {
                         Ok(result) => {
                             info!("✅ 策略 {} 执行成功", index);
                             Ok((index, result))
@@ -340,7 +375,7 @@ impl OptimizedExecutorManager {
                         }
                     }
                 });
-                
+
                 execution_tasks.push(task);
             }
         }
@@ -354,24 +389,25 @@ impl OptimizedExecutorManager {
 
         // 等待第一个成功的结果
         let mut errors = Vec::new();
-        
+
         while !execution_tasks.is_empty() {
             let (result, _index, remaining) = futures::future::select_all(execution_tasks).await;
             execution_tasks = remaining;
-            
+
             match result {
                 Ok(Ok((_strategy_index, execution_result))) => {
                     let total_time = start_time.elapsed();
                     info!("🎉 并行交易执行成功，耗时: {}ms", total_time.as_millis());
-                    
+
                     // 更新统计
                     let mut stats = self.stats.write().await;
                     stats.total_executions += 1;
                     stats.successful_executions += 1;
-                    stats.average_execution_time_ms = 
-                        (stats.average_execution_time_ms * (stats.successful_executions - 1) + total_time.as_millis() as u64) 
+                    stats.average_execution_time_ms = (stats.average_execution_time_ms
+                        * (stats.successful_executions - 1)
+                        + total_time.as_millis() as u64)
                         / stats.successful_executions;
-                    
+
                     return Ok(execution_result);
                 }
                 Ok(Err((strategy_index, e))) => {
@@ -385,24 +421,34 @@ impl OptimizedExecutorManager {
 
         // 所有策略都失败了
         let total_time = start_time.elapsed();
-        error!("💥 所有并行执行策略都失败了，耗时: {}ms", total_time.as_millis());
-        
+        error!(
+            "💥 所有并行执行策略都失败了，耗时: {}ms",
+            total_time.as_millis()
+        );
+
         // 更新统计
         let mut stats = self.stats.write().await;
         stats.total_executions += 1;
         stats.failed_executions += 1;
 
-        Err(ExecutionError::AllStrategiesFailed { 
-            attempts: errors.into_iter().map(|e| ("Parallel".to_string(), e)).collect() 
+        Err(ExecutionError::AllStrategiesFailed {
+            attempts: errors
+                .into_iter()
+                .map(|e| ("Parallel".to_string(), e))
+                .collect(),
         })
     }
 
     /// 获取策略对应的执行器
-    fn get_executor_for_strategy(&self, strategy: &ExecutionStrategy) -> Option<Arc<dyn TransactionExecutor + Send + Sync>> {
+    fn get_executor_for_strategy(
+        &self,
+        strategy: &ExecutionStrategy,
+    ) -> Option<Arc<dyn TransactionExecutor + Send + Sync>> {
         match strategy {
-            ExecutionStrategy::ZeroSlot { .. } => {
-                self.zeroshot_executor.as_ref().map(|e| e.clone() as Arc<dyn TransactionExecutor + Send + Sync>)
-            }
+            ExecutionStrategy::ZeroSlot { .. } => self
+                .zeroshot_executor
+                .as_ref()
+                .map(|e| e.clone() as Arc<dyn TransactionExecutor + Send + Sync>),
             ExecutionStrategy::Fallback { .. } => None,
         }
     }
@@ -410,7 +456,7 @@ impl OptimizedExecutorManager {
     /// 创建执行器
     pub fn create_executor(&self) -> ExecutionStrategy {
         if self.zeroshot_executor.is_some() {
-            ExecutionStrategy::ZeroSlot {   
+            ExecutionStrategy::ZeroSlot {
                 tip_lamports: self.config.zeroshot.default_tip_lamports,
                 region: self.config.zeroshot.default_region.clone(),
             }
@@ -422,7 +468,11 @@ impl OptimizedExecutorManager {
 
     /// 🆕 获取用户的代币账户地址（基于种子派生，与交易构建使用相同逻辑）
     /// 这个方法确保余额查询使用与买入交易完全相同的账户地址
-    pub async fn get_user_token_account_for_mint(&self, mint: &Pubkey, user: &Pubkey) -> Result<Pubkey, crate::executor::errors::ExecutionError> {
+    pub async fn get_user_token_account_for_mint(
+        &self,
+        mint: &Pubkey,
+        user: &Pubkey,
+    ) -> Result<Pubkey, crate::executor::errors::ExecutionError> {
         // 创建临时的TransactionBuilder来访问账户派生方法
         let transaction_builder = crate::executor::transaction_builder::TransactionBuilder::new();
         transaction_builder.get_user_token_account_address(mint, user)
@@ -443,14 +493,17 @@ impl TransactionExecutor for OptimizedExecutorManager {
                 self.execute_trade_parallel(trade_params, strategies).await
             }
             _ => {
-                self.execute_trade_parallel(trade_params, vec![strategy]).await
+                self.execute_trade_parallel(trade_params, vec![strategy])
+                    .await
             }
         }
     }
 
     fn validate_params(&self, params: &TradeParams) -> Result<(), ExecutionError> {
         if params.sol_amount == 0 {
-            return Err(ExecutionError::InvalidParams("SOL amount cannot be zero".to_string()));
+            return Err(ExecutionError::InvalidParams(
+                "SOL amount cannot be zero".to_string(),
+            ));
         }
         Ok(())
     }

@@ -1,9 +1,9 @@
 use anyhow::Result;
 use backoff::future::retry;
 use backoff::ExponentialBackoff;
-use futures_util::StreamExt;
 use futures_util::SinkExt;
-use log::{debug, info, warn, error};
+use futures_util::StreamExt;
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,14 +11,12 @@ use tokio::sync::{Mutex, RwLock};
 use tonic::transport::ClientTlsConfig;
 use yellowstone_grpc_client::GeyserGrpcClient;
 use yellowstone_grpc_proto::geyser::{
-    SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing
+    SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing,
 };
-use yellowstone_grpc_proto::prelude::{
-    subscribe_update::UpdateOneof, CommitmentLevel
-};
+use yellowstone_grpc_proto::prelude::{subscribe_update::UpdateOneof, CommitmentLevel};
 
 use crate::config::StreamShyftConfig;
-use crate::processors::{TransactionProcessor, TokenEvent, TransactionType};
+use crate::processors::{TokenEvent, TransactionProcessor, TransactionType};
 
 // Program IDs
 const PUMPFUN_PROGRAM_ID: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
@@ -60,13 +58,13 @@ pub struct ShyftStream {
 
 impl ShyftStream {
     pub fn new(config: StreamShyftConfig) -> Self {
-        Self { 
+        Self {
             config,
             metrics: Arc::new(RwLock::new(ShyftMetrics::default())),
             zero_attempts: Arc::new(Mutex::new(true)),
         }
     }
-    
+
     pub async fn get_metrics(&self) -> ShyftMetrics {
         self.metrics.read().await.clone()
     }
@@ -74,7 +72,7 @@ impl ShyftStream {
     /// Get connection status information
     pub async fn get_connection_status(&self) -> ConnectionStatus {
         let metrics = self.metrics.read().await;
-        
+
         ConnectionStatus {
             is_connected: false, // We don't maintain persistent connection
             reconnection_attempts: metrics.reconnection_attempts,
@@ -82,22 +80,22 @@ impl ShyftStream {
             connection_errors: metrics.connection_errors,
         }
     }
-    
+
     pub async fn start_streaming<F>(&self, callback: F) -> Result<()>
     where
         F: Fn(TokenEvent) -> Result<()> + Send + Sync + 'static,
     {
         info!("🚀 Starting Shyft gRPC stream for PumpFun new tokens...");
-        
+
         let callback = Arc::new(callback);
         let config = self.config.clone();
-        
+
         retry(ExponentialBackoff::default(), || {
             let config = config.clone();
             let metrics = Arc::clone(&self.metrics);
             let zero_attempts = Arc::clone(&self.zero_attempts);
             let callback = Arc::clone(&callback);
-            
+
             async move {
                 let mut zero_attempts = zero_attempts.lock().await;
                 if *zero_attempts {
@@ -115,11 +113,14 @@ impl ShyftStream {
                         metrics.reconnection_attempts += 1;
                         metrics.last_connection_time = Some(Instant::now());
                     }
-                    connect_client(&config).await.map_err(backoff::Error::transient)?
+                    connect_client(&config)
+                        .await
+                        .map_err(backoff::Error::transient)?
                 };
                 info!("Connected to Shyft gRPC");
 
-                let request = build_subscribe_request(&config).map_err(backoff::Error::Permanent)?;
+                let request =
+                    build_subscribe_request(&config).map_err(backoff::Error::Permanent)?;
 
                 geyser_subscribe(&mut client, request, metrics, callback)
                     .await
@@ -134,7 +135,9 @@ impl ShyftStream {
 }
 
 async fn geyser_subscribe<F>(
-    client: &mut yellowstone_grpc_client::GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>,
+    client: &mut yellowstone_grpc_client::GeyserGrpcClient<
+        impl yellowstone_grpc_client::Interceptor,
+    >,
     request: yellowstone_grpc_proto::geyser::SubscribeRequest,
     metrics: Arc<RwLock<ShyftMetrics>>,
     callback: Arc<F>,
@@ -159,20 +162,27 @@ where
                         };
                         // 调试：只在DEBUG级别显示接收到的交易
                         debug!("📦 收到交易: {} (Slot: {})", signature, update.slot);
-                        
+
                         // 只在DEBUG级别检查和显示程序信息
                         if log::log_enabled!(log::Level::Debug) {
                             if let Some(transaction) = &txn_info.transaction {
                                 if let Some(message) = &transaction.message {
-                                    let account_keys: Vec<String> = message.account_keys.iter()
+                                    let account_keys: Vec<String> = message
+                                        .account_keys
+                                        .iter()
                                         .map(|key| bs58::encode(key).into_string())
                                         .collect();
-                                    
-                                    let has_pumpfun = account_keys.iter().any(|key| key == PUMPFUN_PROGRAM_ID);
-                                    
+
+                                    let has_pumpfun =
+                                        account_keys.iter().any(|key| key == PUMPFUN_PROGRAM_ID);
+
                                     if has_pumpfun {
                                         debug!("🎯 发现包含PumpFun程序的交易: {}", signature);
-                                        debug!("   账户数量: {}, 指令数量: {}", account_keys.len(), message.instructions.len());
+                                        debug!(
+                                            "   账户数量: {}, 指令数量: {}",
+                                            account_keys.len(),
+                                            message.instructions.len()
+                                        );
                                     }
                                 }
                             }
@@ -182,40 +192,56 @@ where
                         {
                             let mut metrics = metrics.write().await;
                             metrics.transactions_processed += 1;
-                            
+
                             // 每处理500个交易打印一次简化的统计信息
                             if metrics.transactions_processed % 500 == 0 {
-                                info!("📊 已处理 {} 笔交易，发现 {} 个新代币", 
-                                     metrics.transactions_processed, 
-                                     metrics.tokens_detected);
+                                info!(
+                                    "📊 已处理 {} 笔交易，发现 {} 个新代币",
+                                    metrics.transactions_processed, metrics.tokens_detected
+                                );
                             }
                         }
 
                         // 使用新的处理器检测代币创建
-                        if let Some(token_event) = processor.process_transaction(&txn_info, update.slot).await {
+                        if let Some(token_event) =
+                            processor.process_transaction(&txn_info, update.slot).await
+                        {
                             match token_event.transaction_type {
                                 TransactionType::TokenCreation => {
-                                    info!("🚀 NEW TOKEN | {} | Slot: {}", 
-                                         token_event.mint.as_deref().unwrap_or("Unknown"), 
-                                         token_event.slot);
+                                    info!(
+                                        "🚀 NEW TOKEN | {} | Slot: {}",
+                                        token_event.mint.as_deref().unwrap_or("Unknown"),
+                                        token_event.slot
+                                    );
                                     info!("   Signature: {}", token_event.signature);
                                     if let Some(sol_amount) = token_event.sol_amount {
-                                        info!("   Creation Cost: {:.4} SOL", sol_amount as f64 / 1_000_000_000.0);
+                                        info!(
+                                            "   Creation Cost: {:.4} SOL",
+                                            sol_amount as f64 / 1_000_000_000.0
+                                        );
                                     }
-                                    
+
                                     // 只在DEBUG模式显示详细信息
                                     if log::log_enabled!(log::Level::Debug) {
-                                        debug!("   Detection Method: {}", token_event.detection_method);
+                                        debug!(
+                                            "   Detection Method: {}",
+                                            token_event.detection_method
+                                        );
                                         debug!("   Accounts: {}", token_event.account_keys.len());
                                         debug!("   完整事件: {:#?}", token_event);
                                     }
                                 }
                                 TransactionType::Buy => {
-                                    info!("💰 BUY | {} | Slot: {}", 
-                                         token_event.mint.as_deref().unwrap_or("Unknown"),
-                                         token_event.slot);
+                                    info!(
+                                        "💰 BUY | {} | Slot: {}",
+                                        token_event.mint.as_deref().unwrap_or("Unknown"),
+                                        token_event.slot
+                                    );
                                     if let Some(sol_amount) = token_event.sol_amount {
-                                        info!("   Max SOL: {:.4} SOL", sol_amount as f64 / 1_000_000_000.0);
+                                        info!(
+                                            "   Max SOL: {:.4} SOL",
+                                            sol_amount as f64 / 1_000_000_000.0
+                                        );
                                     }
                                     if let Some(token_amount) = token_event.token_amount {
                                         info!("   Tokens: {}", token_amount);
@@ -223,11 +249,16 @@ where
                                     debug!("   Signature: {}", token_event.signature);
                                 }
                                 TransactionType::Sell => {
-                                    info!("💸 SELL | {} | Slot: {}", 
-                                         token_event.mint.as_deref().unwrap_or("Unknown"),
-                                         token_event.slot);
+                                    info!(
+                                        "💸 SELL | {} | Slot: {}",
+                                        token_event.mint.as_deref().unwrap_or("Unknown"),
+                                        token_event.slot
+                                    );
                                     if let Some(sol_amount) = token_event.sol_amount {
-                                        info!("   Min SOL: {:.4} SOL", sol_amount as f64 / 1_000_000_000.0);
+                                        info!(
+                                            "   Min SOL: {:.4} SOL",
+                                            sol_amount as f64 / 1_000_000_000.0
+                                        );
                                     }
                                     if let Some(token_amount) = token_event.token_amount {
                                         info!("   Tokens: {}", token_amount);
@@ -239,7 +270,7 @@ where
                                     debug!("其他交易类型: {:?}", token_event.transaction_type);
                                 }
                             }
-                            
+
                             // 更新指标并调用回调
                             {
                                 let mut metrics = metrics.write().await;
@@ -265,7 +296,7 @@ where
                             ping: Some(SubscribeRequestPing { id: 1 }),
                             ..Default::default()
                         })
-                        .await 
+                        .await
                     {
                         error!("Failed to send pong: {}", e);
                     }
@@ -283,13 +314,13 @@ where
             },
             Err(error) => {
                 error!("Stream error: {:?}", error);
-                
+
                 // 更新错误指标
                 {
                     let mut metrics = metrics.write().await;
                     metrics.connection_errors += 1;
                 }
-                
+
                 return Err(anyhow::anyhow!("Stream error: {:?}", error));
             }
         }
@@ -301,25 +332,26 @@ where
 
 /// Extract log message for event parsing
 pub fn extract_log_message(logs: &[String]) -> Option<String> {
-    logs.iter()
-        .find_map(|message| {
-            if message.starts_with("Program data: ") {
-                let encoded = message.trim_start_matches("Program data: ").trim();
-                Some(encoded.to_string())
-            } else {
-                None
-            }
-        })
+    logs.iter().find_map(|message| {
+        if message.starts_with("Program data: ") {
+            let encoded = message.trim_start_matches("Program data: ").trim();
+            Some(encoded.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// Create a gRPC client connection from config
-async fn connect_client(config: &StreamShyftConfig) -> Result<GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>> {
+async fn connect_client(
+    config: &StreamShyftConfig,
+) -> Result<GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>> {
     GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
         .x_token(Some(config.x_token.clone()))?
         .connect_timeout(Duration::from_secs(config.timeout_seconds))
         .timeout(Duration::from_secs(config.timeout_seconds))
         .tls_config(ClientTlsConfig::new().with_native_roots())?
-        .max_decoding_message_size(1024 * 1024 * 1024)  // 1GB max
+        .max_decoding_message_size(1024 * 1024 * 1024) // 1GB max
         .connect()
         .await
         .map_err(Into::into)
@@ -328,7 +360,7 @@ async fn connect_client(config: &StreamShyftConfig) -> Result<GeyserGrpcClient<i
 /// Build subscription request for PumpFun transactions
 fn build_subscribe_request(config: &StreamShyftConfig) -> Result<SubscribeRequest> {
     let mut transactions = HashMap::new();
-    
+
     transactions.insert(
         "client".to_owned(),
         SubscribeRequestFilterTransactions {
@@ -340,7 +372,7 @@ fn build_subscribe_request(config: &StreamShyftConfig) -> Result<SubscribeReques
             signature: None,
         },
     );
-    
+
     let commitment = match config.commitment_level.as_str() {
         "processed" => CommitmentLevel::Processed,
         "confirmed" => CommitmentLevel::Confirmed,

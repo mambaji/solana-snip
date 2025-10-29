@@ -1,13 +1,13 @@
-use solana_sdk::{signature::Signature, pubkey::Pubkey};
-use async_trait::async_trait;
-use serde::{Serialize, Deserialize};
 use crate::executor::errors::ExecutionError;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use solana_sdk::{pubkey::Pubkey, signature::Signature};
 
 /// 交易执行策略类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExecutionStrategy {
     /// 0slot执行策略 - 零延迟确认
-    ZeroSlot { 
+    ZeroSlot {
         tip_lamports: u64,
         region: String, // "fra", "ams", "ny", "tyo", "lax"
     },
@@ -113,14 +113,10 @@ pub trait TransactionBuilder {
     ) -> solana_sdk::instruction::Instruction;
 
     /// 构建计算预算指令 (限制和优先费用)
-    fn build_compute_budget_instructions(
-        &self,
-    ) -> Vec<solana_sdk::instruction::Instruction>;
+    fn build_compute_budget_instructions(&self) -> Vec<solana_sdk::instruction::Instruction>;
 
     /// 构建卖出专用计算预算指令 (卖出通常需要更少的计算单元和优先费)
-    fn build_sell_compute_budget_instructions(
-        &self,
-    ) -> Vec<solana_sdk::instruction::Instruction>;
+    fn build_sell_compute_budget_instructions(&self) -> Vec<solana_sdk::instruction::Instruction>;
 
     /// 为特定交易类型构建计算预算指令
     fn build_compute_budget_for_transaction(
@@ -131,11 +127,13 @@ pub trait TransactionBuilder {
 
     /// 🆕 从TradeSignal构建计算预算指令
     fn build_compute_budget_from_signal(
-        &self, 
+        &self,
         signal: &crate::strategy::TradeSignal,
-        compute_budget_manager: Option<&crate::executor::compute_budget::DynamicComputeBudgetManager>,
+        compute_budget_manager: Option<
+            &crate::executor::compute_budget::DynamicComputeBudgetManager,
+        >,
     ) -> Vec<solana_sdk::instruction::Instruction>;
-    
+
     /// 构建并签名交易
     fn build_signed_transaction(
         &self,

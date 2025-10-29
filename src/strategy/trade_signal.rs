@@ -1,7 +1,7 @@
+use crate::executor::compute_budget::ComputeBudgetTier;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use solana_sdk::pubkey::Pubkey;
-use log::{info, warn};
-use crate::executor::compute_budget::ComputeBudgetTier;
 
 /// 交易信号类型
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,7 +58,7 @@ pub struct TradeSignal {
     pub price_source: Option<String>,
     /// 🔧 新增：代币创建者地址 - 用于 PumpFun creator_vault
     pub creator: Option<Pubkey>,
-    
+
     // 🆕 新增计算预算字段
     /// 计算单元数 - 区分买入/卖出操作
     pub compute_units: u32,
@@ -186,7 +186,7 @@ impl TradeSignal {
             strategy_id,
             mint,
             signal_type: TradeSignalType::Sell,
-            sol_amount: 0, // 🔧 紧急卖出时设为0，将在to_trade_params中重新计算为min_sol_out  
+            sol_amount: 0, // 🔧 紧急卖出时设为0，将在to_trade_params中重新计算为min_sol_out
             token_amount: Some(token_amount),
             max_slippage_bps: 10000, // 100% 滑点容忍度，紧急卖出优先执行
             priority: SignalPriority::Critical,
@@ -246,7 +246,7 @@ impl TradeSignal {
         self.priority_fee_tier = priority_fee_tier;
         self
     }
-    
+
     /// 🆕 新增：设置自定义优先费
     pub fn with_custom_priority_fee(mut self, custom_priority_fee: u64) -> Self {
         self.custom_priority_fee = Some(custom_priority_fee);
@@ -309,10 +309,11 @@ impl TradeSignal {
         }
 
         // 验证滑点范围 - 🔧 修复：紧急卖出允许更高滑点
-        if self.max_slippage_bps > 10000 { // 100% - 允许紧急卖出使用最大允许滑点
+        if self.max_slippage_bps > 10000 {
+            // 100% - 允许紧急卖出使用最大允许滑点
             return Err("滑点过大，超过99.99%".to_string());
         }
-        
+
         // 🔧 新增：对非紧急交易的额外滑点检查
         if self.max_slippage_bps > 10000 && self.priority != SignalPriority::Critical {
             return Err("非紧急交易滑点过大，超过50%".to_string());
@@ -324,10 +325,12 @@ impl TradeSignal {
                 if self.sol_amount == 0 {
                     return Err("买入交易的SOL金额不能为0".to_string());
                 }
-                if self.sol_amount < 1_000_000 { // 0.001 SOL
+                if self.sol_amount < 1_000_000 {
+                    // 0.001 SOL
                     return Err("买入金额太小，最少0.001 SOL".to_string());
                 }
-                if self.sol_amount > 100_000_000_000 { // 100 SOL
+                if self.sol_amount > 100_000_000_000 {
+                    // 100 SOL
                     return Err("买入金额太大，最多100 SOL".to_string());
                 }
             }
@@ -348,7 +351,8 @@ impl TradeSignal {
             if expires_at <= now {
                 return Err("信号已过期".to_string());
             }
-            if expires_at - now > 3600 { // 1小时
+            if expires_at - now > 3600 {
+                // 1小时
                 return Err("过期时间过长，最长1小时".to_string());
             }
         }
@@ -371,16 +375,16 @@ impl TradeSignal {
                 let expected_tokens = (self.sol_amount as f64) / current_price;
                 let slippage_factor = 1.0 - (self.max_slippage_bps as f64 / 10_000.0);
                 let min_tokens = expected_tokens * slippage_factor;
-                
+
                 info!("💰 精确滑点计算 | 价格: {:.9} SOL/token | 期望: {:.0} tokens | 最小: {:.0} tokens | 滑点: {}%", 
                       current_price, expected_tokens, min_tokens, self.max_slippage_bps as f64 / 100.0);
-                
+
                 min_tokens as u64
             } else {
                 // ⚠️ 没有价格信息时的错误处理：拒绝执行而不是使用估算
                 warn!("❌ 买入信号缺少价格信息，无法进行精确滑点保护！建议使用 buy_with_price 创建信号");
                 // 返回一个很大的值来阻止交易执行，强制要求提供价格
-                u64::MAX 
+                u64::MAX
             }
         } else {
             // 🔧 修复：卖出时min_tokens_out设为0，不相关
@@ -402,7 +406,7 @@ impl TradeSignal {
                         let sol_amount = token_amount as f64 * current_price;
                         sol_amount * 1_000_000_000.0 // 转换为lamports
                     };
-                    
+
                     // 🔧 修复：100%滑点容忍度处理 - 紧急卖出优先执行速度
                     let min_sol = if self.max_slippage_bps >= 10000 {
                         // 100%滑点容忍度 = 无滑点限制，使用最低保护确保执行成功
@@ -420,7 +424,7 @@ impl TradeSignal {
                         let slippage_factor = 1.0 - (self.max_slippage_bps as f64 / 10_000.0);
                         expected_sol * slippage_factor
                     };
-                    
+
                     let (expected_sol_display, min_sol_display) = if current_price <= 0.000001 {
                         // 测试兼容：期望值已经是SOL单位
                         (expected_sol, min_sol)
@@ -428,16 +432,16 @@ impl TradeSignal {
                         // 实际交易：将lamports转换为SOL显示
                         (expected_sol / 1_000_000_000.0, min_sol / 1_000_000_000.0)
                     };
-                    
-                    let slippage_display = if self.max_slippage_bps >= 10000 { 
-                        "100%无限制".to_string() 
-                    } else { 
-                        format!("{}%", self.max_slippage_bps as f64 / 100.0) 
+
+                    let slippage_display = if self.max_slippage_bps >= 10000 {
+                        "100%无限制".to_string()
+                    } else {
+                        format!("{}%", self.max_slippage_bps as f64 / 100.0)
                     };
                     info!("💸 卖出滑点计算: 代币={}, 价格={:.9}, 期望SOL={:.4}, 最小SOL={:.4}, 滑点={}, 模式={}", 
                           token_amount, current_price, expected_sol_display, min_sol_display, slippage_display,
                           if current_price <= 0.000001 { "测试兼容" } else { "实际交易" });
-                    
+
                     Some(min_sol as u64)
                 } else {
                     warn!("⚠️ 卖出信号缺少token_amount，无法计算滑点保护");
@@ -460,14 +464,21 @@ impl TradeSignal {
             if price_source == "NO_PRICE_EMERGENCY" {
                 warn!("🚨 紧急卖出模式：无价格信息，使用最低保护执行");
             } else {
-                info!("📊 价格来源: {} | 当前价格: {:.9} SOL/token", 
-                      price_source, self.current_price.unwrap_or(0.0));
+                info!(
+                    "📊 价格来源: {} | 当前价格: {:.9} SOL/token",
+                    price_source,
+                    self.current_price.unwrap_or(0.0)
+                );
             }
         }
-        
+
         // 📊 记录计算预算信息
-        info!("⚡ 计算预算: CU={}, 档位={}, 自定义费={:?}", 
-              self.compute_units, self.priority_fee_tier.as_str(), self.custom_priority_fee);
+        info!(
+            "⚡ 计算预算: CU={}, 档位={}, 自定义费={:?}",
+            self.compute_units,
+            self.priority_fee_tier.as_str(),
+            self.custom_priority_fee
+        );
 
         // 🔧 调试：记录卖出交易的参数信息
         if matches!(self.signal_type, TradeSignalType::Sell) {
@@ -518,7 +529,7 @@ mod tests {
             "test-strategy".to_string(),
             mint,
             1000000000, // 1 SOL
-            300, // 3%
+            300,        // 3%
             "Test buy signal".to_string(),
             0.000001, // 1 token = 0.000001 SOL
             "PumpFun-Buy".to_string(),
@@ -540,7 +551,7 @@ mod tests {
             "test-strategy".to_string(),
             mint,
             1000000, // 1M tokens
-            300, // 3%
+            300,     // 3%
             "Test sell signal".to_string(),
             0.000001, // 1 token = 0.000001 SOL
             "PumpFun-Sell".to_string(),
@@ -562,7 +573,7 @@ mod tests {
             "test-strategy".to_string(),
             mint,
             1000000, // 1M tokens
-            300, // 3%
+            300,     // 3%
             "Test sell signal with price".to_string(),
             0.000001, // 1 token = 0.000001 SOL
             "PumpFun-Buy".to_string(),
@@ -660,7 +671,10 @@ mod tests {
         .with_metadata("test_key".to_string(), "test_value".to_string())
         .with_priority(SignalPriority::Critical);
 
-        assert_eq!(signal.metadata.get("test_key"), Some(&"test_value".to_string()));
+        assert_eq!(
+            signal.metadata.get("test_key"),
+            Some(&"test_value".to_string())
+        );
         assert_eq!(signal.priority, SignalPriority::Critical);
     }
 
@@ -671,18 +685,18 @@ mod tests {
             "test-strategy".to_string(),
             mint,
             1000000000, // 1 SOL
-            300, // 3%
+            300,        // 3%
             "Test buy with price".to_string(),
             0.000001, // 1 token = 0.000001 SOL
             "PumpFun-Buy".to_string(),
         );
 
         let params = signal.to_trade_params();
-        
+
         assert_eq!(params.mint, mint);
         assert_eq!(params.sol_amount, 1000000000); // 输入的SOL金额
         assert_eq!(params.is_buy, true);
-        
+
         // 验证滑点保护计算
         let expected_tokens = 1000000000.0 / 0.000001; // 1 SOL / 0.000001 SOL/token
         let min_tokens_expected = expected_tokens * 0.97; // 97% (3%滑点)
@@ -696,20 +710,20 @@ mod tests {
             "test-strategy".to_string(),
             mint,
             1000000, // 1M tokens
-            300, // 3%
+            300,     // 3%
             "Test sell with price".to_string(),
             0.000001, // 1 token = 0.000001 SOL
             "PumpFun-Buy".to_string(),
         );
 
         let params = signal.to_trade_params();
-        
+
         assert_eq!(params.mint, mint);
         assert_eq!(params.min_tokens_out, 0); // 要卖出的代币数量
         assert_eq!(params.is_buy, false);
-        
+
         // 验证滑点保护计算
-        let expected_sol = 1000000.0 * 0.000001; // 1M tokens * 0.000001 SOL/token  
+        let expected_sol = 1000000.0 * 0.000001; // 1M tokens * 0.000001 SOL/token
         let min_sol_expected = expected_sol * 0.97; // 97% (3%滑点)
         assert_eq!(params.sol_amount, 0); // 卖出时sol_amount为0
         assert_eq!(params.min_sol_out, Some(min_sol_expected as u64));
@@ -729,18 +743,18 @@ mod tests {
         );
 
         let params = signal.to_trade_params();
-        
+
         // 验证基本参数
         assert_eq!(params.mint, mint);
         assert_eq!(params.is_buy, false);
         assert_eq!(signal.max_slippage_bps, 10000); // 100%滑点容忍度
-        
+
         // 验证100%滑点容忍度的处理
         // 对于100%滑点，min_sol_out应该接近1 lamport（最低保护）
         assert!(params.min_sol_out.is_some());
         let min_sol_out = params.min_sol_out.unwrap();
         assert_eq!(min_sol_out, 1); // 100%滑点容忍度时使用1作为最低保护
-        
+
         println!("✅ 100%滑点容忍度测试通过: min_sol_out={}", min_sol_out);
     }
 
@@ -756,17 +770,20 @@ mod tests {
         );
 
         let params = signal.to_trade_params();
-        
+
         // 验证基本参数
         assert_eq!(params.mint, mint);
         assert_eq!(params.is_buy, false);
         assert_eq!(signal.max_slippage_bps, 10000); // 100%滑点容忍度
-        
+
         // 验证无价格情况下的最低保护
         assert!(params.min_sol_out.is_some());
         let min_sol_out = params.min_sol_out.unwrap();
         assert_eq!(min_sol_out, 1); // 无价格时使用1 lamport最低保护
-        
-        println!("✅ 无价格100%滑点容忍度测试通过: min_sol_out={}", min_sol_out);
+
+        println!(
+            "✅ 无价格100%滑点容忍度测试通过: min_sol_out={}",
+            min_sol_out
+        );
     }
 }

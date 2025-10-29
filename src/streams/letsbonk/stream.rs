@@ -1,9 +1,9 @@
 use anyhow::Result;
 use backoff::future::retry;
 use backoff::ExponentialBackoff;
-use futures_util::StreamExt;
 use futures_util::SinkExt;
-use log::{debug, info, warn, error};
+use futures_util::StreamExt;
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,14 +11,12 @@ use tokio::sync::{Mutex, RwLock};
 use tonic::transport::ClientTlsConfig;
 use yellowstone_grpc_client::GeyserGrpcClient;
 use yellowstone_grpc_proto::geyser::{
-    SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing
+    SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing,
 };
-use yellowstone_grpc_proto::prelude::{
-    subscribe_update::UpdateOneof, CommitmentLevel
-};
+use yellowstone_grpc_proto::prelude::{subscribe_update::UpdateOneof, CommitmentLevel};
 
 use crate::config::StreamShyftConfig;
-use crate::processors::{TokenEvent, TransactionType, LetsbonkDetector};
+use crate::processors::{LetsbonkDetector, TokenEvent, TransactionType};
 
 // Raydium Launchpad Program ID
 const RAYDIUM_LAUNCHPAD_PROGRAM_ID: &str = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj";
@@ -62,13 +60,13 @@ pub struct LetsbonkStream {
 
 impl LetsbonkStream {
     pub fn new(config: StreamShyftConfig) -> Self {
-        Self { 
+        Self {
             config,
             metrics: Arc::new(RwLock::new(LetsbonkMetrics::default())),
             zero_attempts: Arc::new(Mutex::new(true)),
         }
     }
-    
+
     pub async fn get_metrics(&self) -> LetsbonkMetrics {
         self.metrics.read().await.clone()
     }
@@ -76,7 +74,7 @@ impl LetsbonkStream {
     /// Get connection status information
     pub async fn get_connection_status(&self) -> LetsbonkConnectionStatus {
         let metrics = self.metrics.read().await;
-        
+
         LetsbonkConnectionStatus {
             is_connected: false, // We don't maintain persistent connection
             reconnection_attempts: metrics.reconnection_attempts,
@@ -84,22 +82,22 @@ impl LetsbonkStream {
             connection_errors: metrics.connection_errors,
         }
     }
-    
+
     pub async fn start_streaming<F>(&self, callback: F) -> Result<()>
     where
         F: Fn(TokenEvent) -> Result<()> + Send + Sync + 'static,
     {
         info!("🚀 Starting Letsbonk gRPC stream for Raydium Launchpad BONK tokens...");
-        
+
         let callback = Arc::new(callback);
         let config = self.config.clone();
-        
+
         retry(ExponentialBackoff::default(), || {
             let config = config.clone();
             let metrics = Arc::clone(&self.metrics);
             let zero_attempts = Arc::clone(&self.zero_attempts);
             let callback = Arc::clone(&callback);
-            
+
             async move {
                 let mut zero_attempts = zero_attempts.lock().await;
                 if *zero_attempts {
@@ -117,11 +115,14 @@ impl LetsbonkStream {
                         metrics.reconnection_attempts += 1;
                         metrics.last_connection_time = Some(Instant::now());
                     }
-                    connect_client(&config).await.map_err(backoff::Error::transient)?
+                    connect_client(&config)
+                        .await
+                        .map_err(backoff::Error::transient)?
                 };
                 info!("✅ Connected to Shyft gRPC for Letsbonk monitoring");
 
-                let request = build_subscribe_request(&config).map_err(backoff::Error::Permanent)?;
+                let request =
+                    build_subscribe_request(&config).map_err(backoff::Error::Permanent)?;
 
                 geyser_subscribe(&mut client, request, metrics, callback)
                     .await
@@ -136,7 +137,9 @@ impl LetsbonkStream {
 }
 
 async fn geyser_subscribe<F>(
-    client: &mut yellowstone_grpc_client::GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>,
+    client: &mut yellowstone_grpc_client::GeyserGrpcClient<
+        impl yellowstone_grpc_client::Interceptor,
+    >,
     request: yellowstone_grpc_proto::geyser::SubscribeRequest,
     metrics: Arc<RwLock<LetsbonkMetrics>>,
     callback: Arc<F>,
@@ -160,7 +163,10 @@ where
                         }
 
                         // Use letsbonk detector to detect BONK token creation
-                        if let Some(token_event) = processor.detect_bonk_token_creation(&txn_info, update.slot).await {
+                        if let Some(token_event) = processor
+                            .detect_bonk_token_creation(&txn_info, update.slot)
+                            .await
+                        {
                             // Update metrics and call callback
                             {
                                 let mut metrics = metrics.write().await;
@@ -187,7 +193,7 @@ where
                             ping: Some(SubscribeRequestPing { id: 1 }),
                             ..Default::default()
                         })
-                        .await 
+                        .await
                     {
                         error!("Failed to send pong: {}", e);
                     }
@@ -205,13 +211,13 @@ where
             },
             Err(error) => {
                 error!("Stream error: {:?}", error);
-                
+
                 // Update error metrics
                 {
                     let mut metrics = metrics.write().await;
                     metrics.connection_errors += 1;
                 }
-                
+
                 return Err(anyhow::anyhow!("Stream error: {:?}", error));
             }
         }
@@ -223,25 +229,26 @@ where
 
 /// Extract log message for event parsing
 pub fn extract_log_message(logs: &[String]) -> Option<String> {
-    logs.iter()
-        .find_map(|message| {
-            if message.starts_with("Program data: ") {
-                let encoded = message.trim_start_matches("Program data: ").trim();
-                Some(encoded.to_string())
-            } else {
-                None
-            }
-        })
+    logs.iter().find_map(|message| {
+        if message.starts_with("Program data: ") {
+            let encoded = message.trim_start_matches("Program data: ").trim();
+            Some(encoded.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 /// Create a gRPC client connection from config
-async fn connect_client(config: &StreamShyftConfig) -> Result<GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>> {
+async fn connect_client(
+    config: &StreamShyftConfig,
+) -> Result<GeyserGrpcClient<impl yellowstone_grpc_client::Interceptor>> {
     GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
         .x_token(Some(config.x_token.clone()))?
         .connect_timeout(Duration::from_secs(config.timeout_seconds))
         .timeout(Duration::from_secs(config.timeout_seconds))
         .tls_config(ClientTlsConfig::new().with_native_roots())?
-        .max_decoding_message_size(1024 * 1024 * 1024)  // 1GB max
+        .max_decoding_message_size(1024 * 1024 * 1024) // 1GB max
         .connect()
         .await
         .map_err(Into::into)
@@ -250,7 +257,7 @@ async fn connect_client(config: &StreamShyftConfig) -> Result<GeyserGrpcClient<i
 /// Build subscription request for Raydium Launchpad transactions
 fn build_subscribe_request(config: &StreamShyftConfig) -> Result<SubscribeRequest> {
     let mut transactions = HashMap::new();
-    
+
     transactions.insert(
         "client".to_owned(),
         SubscribeRequestFilterTransactions {
@@ -262,7 +269,7 @@ fn build_subscribe_request(config: &StreamShyftConfig) -> Result<SubscribeReques
             signature: None,
         },
     );
-    
+
     let commitment = match config.commitment_level.as_str() {
         "processed" => CommitmentLevel::Processed,
         "confirmed" => CommitmentLevel::Confirmed,

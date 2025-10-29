@@ -1,21 +1,25 @@
 use anyhow::Result;
 use clap::Parser;
-use log::{info, warn, error};
-use std::sync::Arc;
+use log::{error, info, warn};
 use solana_sdk::pubkey::Pubkey;
+use std::sync::Arc;
 
 // Import from library - 优化版组件
 use solana_spining::{
-    TokenEvent, TransactionType,
-    ShyftStream, LetsbonkStream,
-    // 优化后的组件 - 只保留新方案
-    OptimizedStrategyManager, OptimizedTokenFilter, OptimizedExecutorManager,
     // 新配置系统
-    config::{ConfigManager, AppConfig},
+    config::{AppConfig, ConfigManager},
+    // 🆕 计算预算管理
+    executor::compute_budget::{ComputeBudgetConfig, DynamicComputeBudgetManager},
     // 区块哈希缓存
     BlockhashCache,
-    // 🆕 计算预算管理
-    executor::compute_budget::{DynamicComputeBudgetManager, ComputeBudgetConfig},
+    LetsbonkStream,
+    OptimizedExecutorManager,
+    // 优化后的组件 - 只保留新方案
+    OptimizedStrategyManager,
+    OptimizedTokenFilter,
+    ShyftStream,
+    TokenEvent,
+    TransactionType,
 };
 
 #[derive(Parser, Debug, Clone)]
@@ -24,31 +28,31 @@ struct Args {
     /// 配置文件路径
     #[arg(short, long, default_value = "config.toml")]
     config: String,
-    
+
     /// 流类型选择
     #[arg(value_enum)]
     stream_type: Option<StreamType>,
-    
+
     /// 策略类型覆盖（可选，会覆盖配置文件设置）
     #[arg(long, value_enum)]
     strategy: Option<StrategyType>,
-    
+
     /// 执行策略覆盖（可选，会覆盖配置文件设置）
     #[arg(long, value_enum)]
     execution: Option<ExecutionStrategyType>,
-    
+
     /// 启用交易（覆盖配置文件设置）
     #[arg(long)]
     trading_enabled: bool,
-    
+
     /// 显示配置摘要
     #[arg(long)]
     show_config: bool,
-    
+
     /// 生成默认配置文件
     #[arg(long)]
     generate_config: bool,
-    
+
     /// 验证配置文件
     #[arg(long)]
     validate_config: bool,
@@ -87,9 +91,9 @@ async fn main() -> Result<()> {
         // .env 文件不存在或读取失败，继续执行（环境变量可能通过其他方式设置）
         eprintln!("Warning: Could not load .env file");
     }
-    
+
     env_logger::init();
-    
+
     let args = Args::parse();
 
     // 处理特殊命令
@@ -153,12 +157,14 @@ async fn main() -> Result<()> {
         let mut cache = BlockhashCache::new(rpc_endpoint_with_key.clone());
         match cache.start() {
             Ok(()) => {
-                info!("✅ 区块哈希缓存已启动，RPC端点: {}", 
-                      if !shyft_rpc_api_key.is_empty() { 
-                          format!("{}?api_key=***", shyft_rpc_endpoint)
-                      } else {
-                          rpc_endpoint_with_key
-                      });
+                info!(
+                    "✅ 区块哈希缓存已启动，RPC端点: {}",
+                    if !shyft_rpc_api_key.is_empty() {
+                        format!("{}?api_key=***", shyft_rpc_endpoint)
+                    } else {
+                        rpc_endpoint_with_key
+                    }
+                );
                 Some(Arc::new(cache))
             }
             Err(e) => {
@@ -169,7 +175,8 @@ async fn main() -> Result<()> {
     };
 
     // 创建计算预算管理器 (在执行器管理器之前)
-    let shared_compute_budget_manager = create_compute_budget_manager(app_config, &config_manager).await?;
+    let shared_compute_budget_manager =
+        create_compute_budget_manager(app_config, &config_manager).await?;
 
     // 初始化执行器管理器
     let executor_manager = if args.trading_enabled {
@@ -187,17 +194,19 @@ async fn main() -> Result<()> {
             None
         } else {
             info!("可用服务: {}", available_services.join(", "));
-            
-            let executor_config = create_executor_config_from_app_config(app_config, &config_manager)?;
-            
+
+            let executor_config =
+                create_executor_config_from_app_config(app_config, &config_manager)?;
+
             // 根据是否有共享的计算预算管理器选择构造函数
             let manager_result = if let Some(ref shared_manager) = shared_compute_budget_manager {
                 info!("🔗 使用共享的计算预算管理器创建执行器管理器");
                 OptimizedExecutorManager::with_compute_budget_manager(
-                    executor_config, 
+                    executor_config,
                     blockhash_cache.clone(),
-                    shared_manager.clone()
-                ).await
+                    shared_manager.clone(),
+                )
+                .await
             } else {
                 info!("📋 使用默认方式创建执行器管理器");
                 OptimizedExecutorManager::new(executor_config, blockhash_cache.clone()).await
@@ -205,8 +214,14 @@ async fn main() -> Result<()> {
 
             match manager_result {
                 Ok(manager) => {
-                    info!("✅ 交易执行器初始化成功 ({})", 
-                        if shared_compute_budget_manager.is_some() { "共享预算" } else { "独立预算" });
+                    info!(
+                        "✅ 交易执行器初始化成功 ({})",
+                        if shared_compute_budget_manager.is_some() {
+                            "共享预算"
+                        } else {
+                            "独立预算"
+                        }
+                    );
                     Some(manager)
                 }
                 Err(e) => {
@@ -221,8 +236,26 @@ async fn main() -> Result<()> {
     };
 
     let result = match stream_type {
-        StreamType::PumpFun => run_pumpfun_stream(args, &config_manager, executor_manager, blockhash_cache.as_ref(), shared_compute_budget_manager).await,
-        StreamType::Letsbonk => run_letsbonk_stream(args, &config_manager, executor_manager, blockhash_cache.as_ref(), shared_compute_budget_manager).await,
+        StreamType::PumpFun => {
+            run_pumpfun_stream(
+                args,
+                &config_manager,
+                executor_manager,
+                blockhash_cache.as_ref(),
+                shared_compute_budget_manager,
+            )
+            .await
+        }
+        StreamType::Letsbonk => {
+            run_letsbonk_stream(
+                args,
+                &config_manager,
+                executor_manager,
+                blockhash_cache.as_ref(),
+                shared_compute_budget_manager,
+            )
+            .await
+        }
     };
 
     // 停止区块哈希缓存
@@ -241,16 +274,14 @@ async fn main() -> Result<()> {
 
 /// 从新配置系统创建执行器配置
 fn create_executor_config_from_app_config(
-    app_config: &AppConfig, 
-    config_manager: &ConfigManager
+    app_config: &AppConfig,
+    config_manager: &ConfigManager,
 ) -> Result<solana_spining::ExecutorConfig> {
-    use solana_spining::executor::{
-        ShyftExecutorConfig, 
-        ExecutorConfig, 
-        ZeroShotConfig, 
-        config::{WalletConfig, GeneralConfig}
-    };
     use solana_sdk::signer::Signer;
+    use solana_spining::executor::{
+        config::{GeneralConfig, WalletConfig},
+        ExecutorConfig, ShyftExecutorConfig, ZeroShotConfig,
+    };
 
     // 获取钱包密钥
     let wallet_keypair = config_manager.get_wallet_keypair()?;
@@ -260,7 +291,10 @@ fn create_executor_config_from_app_config(
         shyft: ShyftExecutorConfig {
             rpc_endpoint: app_config.get_shyft_rpc_endpoint(None),
             grpc_endpoint: app_config.get_shyft_grpc_endpoint(None),
-            api_key: config_manager.get_shyft_rpc_api_key().unwrap_or_default().to_string(),
+            api_key: config_manager
+                .get_shyft_rpc_api_key()
+                .unwrap_or_default()
+                .to_string(),
             timeout_seconds: app_config.shyft.timeout_seconds,
             enabled: app_config.shyft.enabled,
         },
@@ -276,7 +310,10 @@ fn create_executor_config_from_app_config(
                 map
             },
             default_region: app_config.zeroshot.regions.default.clone(),
-            api_key: config_manager.get_zeroshot_api_key().unwrap_or_default().to_string(),
+            api_key: config_manager
+                .get_zeroshot_api_key()
+                .unwrap_or_default()
+                .to_string(),
             default_tip_lamports: app_config.zeroshot.default_tip_lamports,
             max_tip_lamports: app_config.zeroshot.max_tip_lamports,
             tip_accounts: app_config.zeroshot.tip_accounts.accounts.clone(),
@@ -299,92 +336,14 @@ fn create_executor_config_from_app_config(
 }
 
 /// 创建优化代币过滤器
-fn create_optimized_token_filter(strategy: &StrategyType, app_config: &AppConfig) -> Result<OptimizedTokenFilter> {
-    use solana_spining::strategy::optimized_token_filter::FilterCriteria;
-    use solana_spining::processors::TransactionType;
-
-    let base_criteria = &app_config.strategy.token_filter;
-
-    let criteria = match strategy {
-        StrategyType::Default => {
-            FilterCriteria {
-                min_sol_amount: Some(10_000_000), // 0.01 SOL
-                max_sol_amount: None,
-                required_name_keywords: vec![],
-                forbidden_name_keywords: vec!["test".to_string(), "scam".to_string(), "fake".to_string()],
-                min_name_length: Some(3),
-                max_name_length: Some(50),
-                required_symbol_keywords: vec![],
-                forbidden_symbol_keywords: vec!["TEST".to_string(), "SCAM".to_string()],
-                min_symbol_length: Some(3),
-                max_symbol_length: Some(10),
-                max_creation_age_slots: Some(100),
-                allowed_transaction_types: vec![TransactionType::TokenCreation],
-                whitelist_mints: vec![],
-                blacklist_mints: vec![],
-                blacklist_programs: vec![],
-            }
-        }
-        StrategyType::Conservative => {
-            FilterCriteria {
-                min_sol_amount: Some(base_criteria.min_liquidity_sol),
-                max_sol_amount: Some(base_criteria.max_market_cap),
-                required_name_keywords: vec![],
-                forbidden_name_keywords: vec![],
-                min_name_length: Some(3),
-                max_name_length: Some(30),
-                required_symbol_keywords: vec![],
-                forbidden_symbol_keywords: vec![],
-                min_symbol_length: Some(1),
-                max_symbol_length: Some(10),
-                max_creation_age_slots: Some(100),
-                allowed_transaction_types: vec![TransactionType::TokenCreation],
-                whitelist_mints: vec![],
-                blacklist_mints: vec![],
-                blacklist_programs: vec![],
-            }
-        }
-        StrategyType::AiFocused => {
-            FilterCriteria {
-                min_sol_amount: Some(1_000_000_000), // 1 SOL
-                max_sol_amount: None,
-                required_name_keywords: vec!["AI".to_string(), "GPT".to_string(), "Neural".to_string()],
-                forbidden_name_keywords: vec!["test".to_string(), "scam".to_string(), "fake".to_string()],
-                min_name_length: Some(3),
-                max_name_length: Some(50),
-                required_symbol_keywords: vec!["AI".to_string(), "BOT".to_string()],
-                forbidden_symbol_keywords: vec!["TEST".to_string(), "SCAM".to_string()],
-                min_symbol_length: Some(3),
-                max_symbol_length: Some(10),
-                max_creation_age_slots: Some(100),
-                allowed_transaction_types: vec![TransactionType::TokenCreation],
-                whitelist_mints: vec![],
-                blacklist_mints: vec![],
-                blacklist_programs: vec![],
-            }
-        }
-        StrategyType::Aggressive => {
-            FilterCriteria {
-                min_sol_amount: Some(1_000_000), // 0.001 SOL
-                max_sol_amount: None,
-                required_name_keywords: vec![],
-                forbidden_name_keywords: vec!["scam".to_string()],
-                min_name_length: Some(1),
-                max_name_length: Some(100),
-                required_symbol_keywords: vec![],
-                forbidden_symbol_keywords: vec!["SCAM".to_string()],
-                min_symbol_length: Some(1),
-                max_symbol_length: Some(20),
-                max_creation_age_slots: Some(5),
-                allowed_transaction_types: vec![TransactionType::TokenCreation],
-                whitelist_mints: vec![],
-                blacklist_mints: vec![],
-                blacklist_programs: vec![],
-            }
-        }
-    };
-
-    Ok(OptimizedTokenFilter::new(criteria))
+fn create_optimized_token_filter(
+    _strategy: &StrategyType,
+    _app_config: &AppConfig,
+) -> Result<OptimizedTokenFilter> {
+    // 所有策略类型都使用默认的优化过滤器配置
+    // 配置从 config.toml 的 strategy.token_filter 部分读取
+    // 后续可以从app_config中读取配置来动态创建过滤器
+    Ok(OptimizedTokenFilter::default_sniper_strategy())
 }
 
 /// 创建计算预算管理器
@@ -395,9 +354,10 @@ async fn create_compute_budget_manager(
     if let Some(ref cb_config_file) = app_config.compute_budget {
         if cb_config_file.enabled {
             info!("🚀 初始化动态计算预算管理器");
-            
+
             // 从配置文件创建运行时配置
-            let runtime_config = match ComputeBudgetConfig::from_config_file(cb_config_file.clone()) {
+            let runtime_config = match ComputeBudgetConfig::from_config_file(cb_config_file.clone())
+            {
                 Ok(config) => {
                     info!("✅ 计算预算配置加载成功");
                     info!("   - 买入CU: {}", config.pumpfun_buy_cu);
@@ -410,32 +370,36 @@ async fn create_compute_budget_manager(
                     return Err(anyhow::anyhow!("计算预算配置解析失败: {}", e));
                 }
             };
-            
+
             // 创建RPC客户端用于费用监控
             let rpc_client = {
                 let shyft_rpc_endpoint = app_config.get_shyft_rpc_endpoint(None);
                 let shyft_rpc_api_key = config_manager.get_shyft_rpc_api_key().unwrap_or_default();
-                
+
                 let rpc_endpoint_with_key = if !shyft_rpc_api_key.is_empty() {
                     format!("{}?api_key={}", shyft_rpc_endpoint, shyft_rpc_api_key)
                 } else {
                     warn!("⚠️ Shyft RPC API key为空，费用监控可能失败");
                     shyft_rpc_endpoint.clone()
                 };
-                
-                info!("🔗 使用Shyft RPC进行费用监控: {}", 
-                      if !shyft_rpc_api_key.is_empty() { 
-                          format!("{}?api_key=***", shyft_rpc_endpoint)
-                      } else { 
-                          rpc_endpoint_with_key.clone() 
-                      });
-                
-                Some(solana_client::rpc_client::RpcClient::new(rpc_endpoint_with_key))
+
+                info!(
+                    "🔗 使用Shyft RPC进行费用监控: {}",
+                    if !shyft_rpc_api_key.is_empty() {
+                        format!("{}?api_key=***", shyft_rpc_endpoint)
+                    } else {
+                        rpc_endpoint_with_key.clone()
+                    }
+                );
+
+                Some(solana_client::rpc_client::RpcClient::new(
+                    rpc_endpoint_with_key,
+                ))
             };
-            
+
             // 创建管理器实例
             let manager = Arc::new(DynamicComputeBudgetManager::new(runtime_config, rpc_client));
-            
+
             // 如果有RPC客户端，启动费用监控
             if manager.config.fee_refresh_interval > 0 {
                 info!("📊 启动优先费用监控任务");
@@ -444,7 +408,7 @@ async fn create_compute_budget_manager(
                     warn!("   将继续运行但使用默认费用配置");
                 }
             }
-            
+
             Ok(Some(manager))
         } else {
             info!("📋 计算预算管理已禁用");
@@ -456,17 +420,67 @@ async fn create_compute_budget_manager(
     }
 }
 
+fn build_strategy_config(
+    app_config: &AppConfig,
+    holding_override: Option<u64>,
+) -> solana_spining::StrategyConfig {
+    let mut take_profit_batches = app_config.strategy.trading.take_profit_batches.clone();
+    for batch in &mut take_profit_batches {
+        if batch.threshold_pct < 0.0 {
+            batch.threshold_pct = batch.threshold_pct.abs();
+        }
+    }
+    take_profit_batches.sort_by(|a, b| {
+        a.threshold_pct
+            .partial_cmp(&b.threshold_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut stop_loss_batches = app_config.strategy.trading.stop_loss_batches.clone();
+    for batch in &mut stop_loss_batches {
+        batch.threshold_pct = -batch.threshold_pct.abs();
+    }
+    stop_loss_batches.sort_by(|a, b| {
+        a.threshold_pct
+            .abs()
+            .partial_cmp(&b.threshold_pct.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    solana_spining::StrategyConfig {
+        buy_amount_lamports: app_config.strategy.trading.buy_amount_lamports,
+        max_slippage_bps: app_config.general.default_slippage_bps,
+        holding_duration_seconds: holding_override
+            .unwrap_or(app_config.strategy.trading.holding_duration_seconds),
+        stop_loss_percentage: app_config
+            .strategy
+            .trading
+            .stop_loss_percent
+            .map(|v| -v.abs()),
+        take_profit_percentage: app_config
+            .strategy
+            .trading
+            .take_profit_percent
+            .map(|v| v.abs()),
+        enable_emergency_sell: app_config.strategy.trading.enable_emergency_sell,
+        take_profit_batches,
+        stop_loss_batches,
+        trailing_take_profit: app_config.strategy.trading.trailing_take_profit.clone(),
+        trailing_stop: app_config.strategy.trading.trailing_stop.clone(),
+    }
+}
+
 async fn run_pumpfun_stream(
-    args: Args, 
+    args: Args,
     config_manager: &ConfigManager,
     executor_manager: Option<Arc<OptimizedExecutorManager>>,
     _blockhash_cache: Option<&Arc<BlockhashCache>>,
     shared_compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
 ) -> Result<()> {
     info!("启动 Shyft gRPC 监听");
-    
+
     let app_config = &config_manager.app_config;
-    
+
     // 使用共享的计算预算管理器，如果没有则创建新的
     let compute_budget_manager = if let Some(shared_manager) = shared_compute_budget_manager {
         info!("🔗 使用共享的计算预算管理器");
@@ -475,32 +489,27 @@ async fn run_pumpfun_stream(
         info!("📋 创建新的计算预算管理器");
         create_compute_budget_manager(app_config, config_manager).await?
     };
-    
+
     // 创建优化版策略管理器
-    let strategy_config = solana_spining::StrategyConfig {
-        buy_amount_lamports: app_config.strategy.trading.buy_amount_lamports,
-        max_slippage_bps: app_config.general.default_slippage_bps,
-        holding_duration_seconds: 3,
-        stop_loss_percentage: Some(app_config.strategy.trading.stop_loss_percent),
-        take_profit_percentage: Some(app_config.strategy.trading.take_profit_percent),
-        enable_emergency_sell: true,
-    };
-    
+    let strategy_config = build_strategy_config(app_config, Some(3));
+
     let strategy_type = args.strategy.unwrap_or(StrategyType::Default);
     let optimized_filter = create_optimized_token_filter(&strategy_type, app_config)?;
-    
+
     // 🔧 修复：使用钱包监控配置创建策略管理器
     let wallet_monitoring_config = if let Some(ref wallet_config) = app_config.wallet_monitoring {
         if wallet_config.enabled {
-            let wallet_address = wallet_config.wallet_address
+            let wallet_address = wallet_config
+                .wallet_address
                 .parse::<Pubkey>()
                 .map_err(|e| anyhow::anyhow!("解析钱包地址失败: {}", e))?;
-            
+
             let shyft_config = solana_spining::StreamShyftConfig::new(
-                app_config.get_shyft_grpc_endpoint(None), 
-                config_manager.get_shyft_api_key()?.to_string()
-            ).with_timeout(app_config.shyft.timeout_seconds);
-            
+                app_config.get_shyft_grpc_endpoint(None),
+                config_manager.get_shyft_api_key()?.to_string(),
+            )
+            .with_timeout(app_config.shyft.timeout_seconds);
+
             info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
             Some((shyft_config, wallet_address))
         } else {
@@ -511,86 +520,108 @@ async fn run_pumpfun_stream(
         info!("⚠️ 未配置钱包监控");
         None
     };
-    
-    let strategy_manager = OptimizedStrategyManager::new_with_wallet_monitoring(
+
+    let strategy_manager = OptimizedStrategyManager::new(
         executor_manager.clone(),
         Some(strategy_config.clone()),
         Some(app_config.strategy.trading.max_positions as usize),
         optimized_filter,
-        compute_budget_manager, // 🆕 传递计算预算管理器
-        wallet_monitoring_config, // 🔧 传递钱包监控配置
+        compute_budget_manager,    // 🆕 传递计算预算管理器
+        wallet_monitoring_config,  // 🔧 传递钱包监控配置
         _blockhash_cache.cloned(), // 传递区块哈希缓存用于区块对齐
     );
-    
-    info!("最大并发策略数: {}", app_config.strategy.trading.max_positions);
-    
+
+    info!(
+        "最大并发策略数: {}",
+        app_config.strategy.trading.max_positions
+    );
+
     let config = solana_spining::StreamShyftConfig::new(
-        app_config.get_shyft_grpc_endpoint(None), 
-        config_manager.get_shyft_api_key()?.to_string()
-    ).with_timeout(app_config.shyft.timeout_seconds);
+        app_config.get_shyft_grpc_endpoint(None),
+        config_manager.get_shyft_api_key()?.to_string(),
+    )
+    .with_timeout(app_config.shyft.timeout_seconds);
 
     let stream = ShyftStream::new(config);
-    
+
     info!("已连接 Shyft gRPC");
     if executor_manager.is_some() {
-        info!("交易模式: 自动策略管理, 交易金额: {:.4} SOL", strategy_config.buy_amount_lamports as f64 / 1_000_000_000.0);
+        info!(
+            "交易模式: 自动策略管理, 交易金额: {:.4} SOL",
+            strategy_config.buy_amount_lamports as f64 / 1_000_000_000.0
+        );
     } else {
         info!("交易模式: 只读监控");
     }
 
     // 创建事件处理回调
     let strategy_manager_clone = strategy_manager.clone();
-    
-    stream.start_streaming(move |event: TokenEvent| {
-        let strategy_manager_for_event = strategy_manager_clone.clone();
-        info!("创建者/交易者钱包地址：{}", event.creator_wallet.as_deref().unwrap_or("Unknown"));
-        // 记录关键事件
-        match event.transaction_type {
-            TransactionType::TokenCreation => {
-                info!("[Shyft] 新代币创建: {}", event.mint.as_deref().unwrap_or("Unknown"));
-            }
-            TransactionType::Buy => {
-                if let Some(sol_amount) = event.sol_amount {
-                    info!("[Shyft] 买入 {:.4} SOL: {}", sol_amount as f64 / 1_000_000_000.0, event.mint.as_deref().unwrap_or("Unknown"));
+
+    stream
+        .start_streaming(move |event: TokenEvent| {
+            let strategy_manager_for_event = strategy_manager_clone.clone();
+            info!(
+                "创建者/交易者钱包地址：{}",
+                event.creator_wallet.as_deref().unwrap_or("Unknown")
+            );
+            // 记录关键事件
+            match event.transaction_type {
+                TransactionType::TokenCreation => {
+                    info!(
+                        "[Shyft] 新代币创建: {}",
+                        event.mint.as_deref().unwrap_or("Unknown")
+                    );
                 }
-            }
-            TransactionType::Sell => {
-                if let Some(sol_amount) = event.sol_amount {
-                    info!("[Shyft] 卖出 {:.4} SOL: {}", sol_amount as f64 / 1_000_000_000.0, event.mint.as_deref().unwrap_or("Unknown"));
+                TransactionType::Buy => {
+                    if let Some(sol_amount) = event.sol_amount {
+                        info!(
+                            "[Shyft] 买入 {:.4} SOL: {}",
+                            sol_amount as f64 / 1_000_000_000.0,
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    }
                 }
+                TransactionType::Sell => {
+                    if let Some(sol_amount) = event.sol_amount {
+                        info!(
+                            "[Shyft] 卖出 {:.4} SOL: {}",
+                            sol_amount as f64 / 1_000_000_000.0,
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-                
-        // 所有事件类型都传递给策略管理器处理
-        
-        tokio::spawn(async move {
-            let _start_time = std::time::Instant::now();
-            
-            // 传递给优化版策略管理器处理
-            if let Err(e) = strategy_manager_for_event.handle_token_event(&event).await {
-                error!("处理代币时出错: {}", e);
-            }
-            
-        });
-        
-        Ok(())
-    }).await?;
+
+            // 所有事件类型都传递给策略管理器处理
+
+            tokio::spawn(async move {
+                let _start_time = std::time::Instant::now();
+
+                // 传递给优化版策略管理器处理
+                if let Err(e) = strategy_manager_for_event.handle_token_event(&event).await {
+                    error!("处理代币时出错: {}", e);
+                }
+            });
+
+            Ok(())
+        })
+        .await?;
 
     Ok(())
 }
 
 async fn run_letsbonk_stream(
-    args: Args, 
+    args: Args,
     config_manager: &ConfigManager,
     executor_manager: Option<Arc<OptimizedExecutorManager>>,
     _blockhash_cache: Option<&Arc<BlockhashCache>>,
     shared_compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
 ) -> Result<()> {
     info!("启动 Letsbonk 监听");
-    
+
     let app_config = &config_manager.app_config;
-    
+
     // 使用共享的计算预算管理器，如果没有则创建新的
     let compute_budget_manager = if let Some(shared_manager) = shared_compute_budget_manager {
         info!("🔗 使用共享的计算预算管理器");
@@ -599,32 +630,27 @@ async fn run_letsbonk_stream(
         info!("📋 创建新的计算预算管理器");
         create_compute_budget_manager(app_config, config_manager).await?
     };
-    
+
     // 创建优化版策略管理器
-    let strategy_config = solana_spining::StrategyConfig {
-        buy_amount_lamports: app_config.strategy.trading.buy_amount_lamports,
-        max_slippage_bps: app_config.general.default_slippage_bps,
-        holding_duration_seconds: 60,
-        stop_loss_percentage: Some(app_config.strategy.trading.stop_loss_percent),
-        take_profit_percentage: Some(app_config.strategy.trading.take_profit_percent),
-        enable_emergency_sell: true,
-    };
-    
+    let strategy_config = build_strategy_config(app_config, Some(60));
+
     let strategy_type = args.strategy.unwrap_or(StrategyType::Conservative);
     let optimized_filter = create_optimized_token_filter(&strategy_type, app_config)?;
-    
+
     // 🔧 修复：使用钱包监控配置创建策略管理器
     let wallet_monitoring_config = if let Some(ref wallet_config) = app_config.wallet_monitoring {
         if wallet_config.enabled {
-            let wallet_address = wallet_config.wallet_address
+            let wallet_address = wallet_config
+                .wallet_address
                 .parse::<Pubkey>()
                 .map_err(|e| anyhow::anyhow!("解析钱包地址失败: {}", e))?;
-            
+
             let shyft_config = solana_spining::StreamShyftConfig::new(
-                app_config.get_shyft_grpc_endpoint(None), 
-                config_manager.get_shyft_api_key()?.to_string()
-            ).with_timeout(app_config.shyft.timeout_seconds);
-            
+                app_config.get_shyft_grpc_endpoint(None),
+                config_manager.get_shyft_api_key()?.to_string(),
+            )
+            .with_timeout(app_config.shyft.timeout_seconds);
+
             info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
             Some((shyft_config, wallet_address))
         } else {
@@ -635,77 +661,100 @@ async fn run_letsbonk_stream(
         info!("⚠️ 未配置钱包监控");
         None
     };
-    
-    let strategy_manager = OptimizedStrategyManager::new_with_wallet_monitoring(
+
+    let strategy_manager = OptimizedStrategyManager::new(
         executor_manager.clone(),
         Some(strategy_config.clone()),
         Some(app_config.strategy.trading.max_positions as usize),
         optimized_filter,
-        compute_budget_manager, // 🆕 传递计算预算管理器
-        wallet_monitoring_config, // 🔧 传递钱包监控配置
+        compute_budget_manager,    // 🆕 传递计算预算管理器
+        wallet_monitoring_config,  // 🔧 传递钱包监控配置
         _blockhash_cache.cloned(), // 传递区块哈希缓存用于区块对齐
     );
-    
-    info!("最大并发策略数: {}", app_config.strategy.trading.max_positions);
-    
+
+    info!(
+        "最大并发策略数: {}",
+        app_config.strategy.trading.max_positions
+    );
+
     let config = solana_spining::StreamShyftConfig::new(
-        app_config.get_shyft_grpc_endpoint(None), 
-        config_manager.get_shyft_api_key()?.to_string()
-    ).with_timeout(app_config.shyft.timeout_seconds);
+        app_config.get_shyft_grpc_endpoint(None),
+        config_manager.get_shyft_api_key()?.to_string(),
+    )
+    .with_timeout(app_config.shyft.timeout_seconds);
 
     let stream = LetsbonkStream::new(config);
-    
+
     info!("已连接 Shyft gRPC，监听 BONK 代币");
     if executor_manager.is_some() {
-        info!("交易模式: 自动策略管理, 交易金额: {:.4} SOL", strategy_config.buy_amount_lamports as f64 / 1_000_000_000.0);
+        info!(
+            "交易模式: 自动策略管理, 交易金额: {:.4} SOL",
+            strategy_config.buy_amount_lamports as f64 / 1_000_000_000.0
+        );
     } else {
         info!("交易模式: 只读监控");
     }
 
     // 创建优化版事件处理回调
     let strategy_manager_clone = strategy_manager.clone();
-    
-    stream.start_streaming(move |event: TokenEvent| {
-        let strategy_manager_for_event = strategy_manager_clone.clone();
-        
-        // 记录关键事件
-        match event.transaction_type {
-            TransactionType::TokenCreation => {
-                let has_buy_info = event.sol_amount.is_some() && event.token_amount.is_some() && 
-                    event.detection_method.contains("含买入");
-                
-                if has_buy_info {
-                    info!("[BONK] 新代币+买入: {}", event.mint.as_deref().unwrap_or("Unknown"));
-                } else {
-                    info!("[BONK] 新代币创建: {}", event.mint.as_deref().unwrap_or("Unknown"));
+
+    stream
+        .start_streaming(move |event: TokenEvent| {
+            let strategy_manager_for_event = strategy_manager_clone.clone();
+
+            // 记录关键事件
+            match event.transaction_type {
+                TransactionType::TokenCreation => {
+                    let has_buy_info = event.sol_amount.is_some()
+                        && event.token_amount.is_some()
+                        && event.detection_method.contains("含买入");
+
+                    if has_buy_info {
+                        info!(
+                            "[BONK] 新代币+买入: {}",
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    } else {
+                        info!(
+                            "[BONK] 新代币创建: {}",
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    }
                 }
-            }
-            TransactionType::Buy => {
-                if let Some(sol_amount) = event.sol_amount {
-                    info!("[BONK] 买入 {:.4} SOL: {}", sol_amount as f64 / 1_000_000_000.0, event.mint.as_deref().unwrap_or("Unknown"));
+                TransactionType::Buy => {
+                    if let Some(sol_amount) = event.sol_amount {
+                        info!(
+                            "[BONK] 买入 {:.4} SOL: {}",
+                            sol_amount as f64 / 1_000_000_000.0,
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    }
                 }
-            }
-            TransactionType::Sell => {
-                if let Some(sol_amount) = event.sol_amount {
-                    info!("[BONK] 卖出 {:.4} SOL: {}", sol_amount as f64 / 1_000_000_000.0, event.mint.as_deref().unwrap_or("Unknown"));
+                TransactionType::Sell => {
+                    if let Some(sol_amount) = event.sol_amount {
+                        info!(
+                            "[BONK] 卖出 {:.4} SOL: {}",
+                            sol_amount as f64 / 1_000_000_000.0,
+                            event.mint.as_deref().unwrap_or("Unknown")
+                        );
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        
-        // 所有事件类型都传递给策略管理器处理
-        tokio::spawn(async move {
-            let _start_time = std::time::Instant::now();
-            
-            // 传递给策略管理器处理
-            if let Err(e) = strategy_manager_for_event.handle_token_event(&event).await {
-                error!("策略管理器处理事件失败: {}", e);
-            }
-            
-        });
-        
-        Ok(())
-    }).await?;
+
+            // 所有事件类型都传递给策略管理器处理
+            tokio::spawn(async move {
+                let _start_time = std::time::Instant::now();
+
+                // 传递给策略管理器处理
+                if let Err(e) = strategy_manager_for_event.handle_token_event(&event).await {
+                    error!("策略管理器处理事件失败: {}", e);
+                }
+            });
+
+            Ok(())
+        })
+        .await?;
 
     Ok(())
 }

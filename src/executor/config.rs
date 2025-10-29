@@ -1,6 +1,6 @@
-use serde::{Serialize, Deserialize};
-use solana_sdk::pubkey::Pubkey;
 use crate::executor::errors::ExecutionError;
+use serde::{Deserialize, Serialize};
+use solana_sdk::pubkey::Pubkey;
 
 /// 执行器配置管理
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,14 +41,14 @@ impl Default for JitoConfig {
         Self {
             block_engine_endpoint: "https://mainnet.block-engine.jito.wtf".to_string(),
             available_regions: vec![
-                "ny".to_string(), 
-                "fra".to_string(), 
-                "tyo".to_string(), 
-                "ams".to_string()
+                "ny".to_string(),
+                "fra".to_string(),
+                "tyo".to_string(),
+                "ams".to_string(),
             ],
             default_region: "ny".to_string(),
             default_tip_lamports: 10_000, // 0.00001 SOL
-            max_tip_lamports: 1_000_000, // 0.001 SOL
+            max_tip_lamports: 1_000_000,  // 0.001 SOL
             tip_accounts: vec![
                 "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5".to_string(),
                 "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe".to_string(),
@@ -128,9 +128,9 @@ impl Default for ZeroShotConfig {
             base_endpoint: "https://ny.0slot.trade".to_string(), // 默认使用ny端点
             regional_endpoints,
             default_region: "ny".to_string(),
-            api_key: "".to_string(), // 需要从环境变量获取
+            api_key: "".to_string(),         // 需要从环境变量获取
             default_tip_lamports: 1_000_000, // 0.001 SOL (最低要求)
-            max_tip_lamports: 100_000_000, // 0.1 SOL
+            max_tip_lamports: 100_000_000,   // 0.1 SOL
             tip_accounts: vec![
                 "4HiwLEP2Bzqj3hM2ENxJuzhcPCdsafwiet3oGkMkuQY4".to_string(),
                 "7toBU3inhmrARGngC7z6SjyP85HgGMmCTEwGNRAcYnEK".to_string(),
@@ -144,7 +144,7 @@ impl Default for ZeroShotConfig {
                 "3Rz8uD83QsU8wKvZbgWAPvCNDU6Fy8TSZTMcPm3RB6zt".to_string(),
             ],
             timeout_seconds: 10, // 更短的超时，适合0slot快速确认
-            enabled: false, // 默认禁用，需要手动配置
+            enabled: false,      // 默认禁用，需要手动配置
         }
     }
 }
@@ -189,7 +189,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             default_slippage_bps: 300, // 3%
-            max_slippage_bps: 1000, // 10%
+            max_slippage_bps: 1000,    // 10%
             default_max_retries: 3,
             retry_base_delay_ms: 1000,
             network_timeout_ms: 30000,
@@ -210,7 +210,9 @@ impl ExecutorConfig {
         if let Ok(api_key) = std::env::var("SHYFT_API_KEY") {
             config.shyft.api_key = api_key;
         } else {
-            return Err(ExecutionError::Configuration("SHYFT_API_KEY is required".to_string()));
+            return Err(ExecutionError::Configuration(
+                "SHYFT_API_KEY is required".to_string(),
+            ));
         }
 
         // ZeroSlot配置
@@ -226,13 +228,16 @@ impl ExecutorConfig {
         if let Ok(private_key) = std::env::var("WALLET_PRIVATE_KEY") {
             config.wallet.private_key = private_key;
         } else {
-            return Err(ExecutionError::Configuration("WALLET_PRIVATE_KEY is required".to_string()));
+            return Err(ExecutionError::Configuration(
+                "WALLET_PRIVATE_KEY is required".to_string(),
+            ));
         }
 
         // 通用配置
         if let Ok(slippage) = std::env::var("DEFAULT_SLIPPAGE_BPS") {
-            config.general.default_slippage_bps = slippage.parse()
-                .map_err(|e| ExecutionError::Configuration(format!("Invalid DEFAULT_SLIPPAGE_BPS: {}", e)))?;
+            config.general.default_slippage_bps = slippage.parse().map_err(|e| {
+                ExecutionError::Configuration(format!("Invalid DEFAULT_SLIPPAGE_BPS: {}", e))
+            })?;
         }
         if let Ok(verbose) = std::env::var("VERBOSE_LOGGING") {
             config.general.verbose_logging = verbose.to_lowercase() == "true";
@@ -250,8 +255,9 @@ impl ExecutorConfig {
 
     /// 从文件加载配置
     pub fn load_from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ExecutionError> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| ExecutionError::Configuration(format!("Failed to read config file: {}", e)))?;
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            ExecutionError::Configuration(format!("Failed to read config file: {}", e))
+        })?;
         serde_json::from_str(&content)
             .map_err(|e| ExecutionError::Configuration(format!("Failed to parse config: {}", e)))
     }
@@ -260,27 +266,37 @@ impl ExecutorConfig {
     pub fn validate(&self) -> Result<(), ExecutionError> {
         // 验证钱包私钥
         if self.wallet.private_key.is_empty() {
-            return Err(ExecutionError::Configuration("Wallet private key is required".to_string()));
+            return Err(ExecutionError::Configuration(
+                "Wallet private key is required".to_string(),
+            ));
         }
 
         // 尝试解析私钥以验证格式
         bs58::decode(&self.wallet.private_key)
             .into_vec()
-            .map_err(|_| ExecutionError::Configuration("Invalid wallet private key format".to_string()))?;
+            .map_err(|_| {
+                ExecutionError::Configuration("Invalid wallet private key format".to_string())
+            })?;
 
         // 验证Shyft API key
         if self.shyft.enabled && self.shyft.api_key.is_empty() {
-            return Err(ExecutionError::Configuration("Shyft API key is required when Shyft is enabled".to_string()));
+            return Err(ExecutionError::Configuration(
+                "Shyft API key is required when Shyft is enabled".to_string(),
+            ));
         }
 
         // 验证ZeroSlot API key
         if self.zeroshot.enabled && self.zeroshot.api_key.is_empty() {
-            return Err(ExecutionError::Configuration("ZeroSlot API key is required when ZeroSlot is enabled".to_string()));
+            return Err(ExecutionError::Configuration(
+                "ZeroSlot API key is required when ZeroSlot is enabled".to_string(),
+            ));
         }
 
         // 验证滑点设置
         if self.general.default_slippage_bps > self.general.max_slippage_bps {
-            return Err(ExecutionError::Configuration("Default slippage cannot be greater than max slippage".to_string()));
+            return Err(ExecutionError::Configuration(
+                "Default slippage cannot be greater than max slippage".to_string(),
+            ));
         }
 
         Ok(())

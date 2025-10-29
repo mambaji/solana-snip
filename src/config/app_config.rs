@@ -1,6 +1,7 @@
-use serde::{Serialize, Deserialize};
-use crate::executor::errors::ExecutionError;
 use crate::executor::compute_budget::ComputeBudgetConfigFromFile;
+use crate::executor::errors::ExecutionError;
+use crate::strategy::{SellBatchConfig, TrailingConfig};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamShyftConfig {
@@ -164,9 +165,36 @@ pub struct TokenFilterConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradingConfig {
     pub buy_amount_lamports: u64,
-    pub take_profit_percent: f64,
-    pub stop_loss_percent: f64,
+    #[serde(default = "default_take_profit_percent")]
+    pub take_profit_percent: Option<f64>,
+    #[serde(default = "default_stop_loss_percent")]
+    pub stop_loss_percent: Option<f64>,
     pub max_positions: u32,
+    #[serde(default)]
+    pub take_profit_batches: Vec<SellBatchConfig>,
+    #[serde(default)]
+    pub stop_loss_batches: Vec<SellBatchConfig>,
+    #[serde(default)]
+    pub trailing_take_profit: Option<TrailingConfig>,
+    #[serde(default)]
+    pub trailing_stop: Option<TrailingConfig>,
+    #[serde(default = "default_enable_emergency_sell")]
+    pub enable_emergency_sell: bool,
+    #[serde(default = "default_holding_duration_seconds")]
+    pub holding_duration_seconds: u64,
+}
+
+fn default_take_profit_percent() -> Option<f64> {
+    Some(200.0)
+}
+fn default_stop_loss_percent() -> Option<f64> {
+    Some(50.0)
+}
+fn default_enable_emergency_sell() -> bool {
+    true
+}
+fn default_holding_duration_seconds() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,16 +222,58 @@ pub struct WalletMonitoringConfig {
     pub timeout_seconds: u64,
 }
 
+fn validate_sell_batch(kind: &str, batch: &SellBatchConfig) -> Result<(), ExecutionError> {
+    if !(0.0..=1.0).contains(&batch.sell_ratio) {
+        return Err(ExecutionError::Configuration(format!(
+            "{} batch sell_ratio must be between 0.0 and 1.0",
+            kind
+        )));
+    }
+    if batch.sell_ratio <= 0.0 {
+        return Err(ExecutionError::Configuration(format!(
+            "{} batch sell_ratio must be greater than 0",
+            kind
+        )));
+    }
+    if batch.threshold_pct == 0.0 {
+        return Err(ExecutionError::Configuration(format!(
+            "{} batch threshold_pct cannot be 0",
+            kind
+        )));
+    }
+    Ok(())
+}
+
+fn validate_trailing_config(kind: &str, config: &TrailingConfig) -> Result<(), ExecutionError> {
+    if !(0.0..=1.0).contains(&config.sell_ratio) || config.sell_ratio <= 0.0 {
+        return Err(ExecutionError::Configuration(format!(
+            "{} sell_ratio must be between 0 and 1",
+            kind
+        )));
+    }
+    if config.retrace_pct <= 0.0 {
+        return Err(ExecutionError::Configuration(format!(
+            "{} retrace_pct must be greater than 0",
+            kind
+        )));
+    }
+    Ok(())
+}
+
 impl AppConfig {
     pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, ExecutionError> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| ExecutionError::Configuration(format!("Failed to read config file: {}", e)))?;
-        
-        toml::from_str(&content)
-            .map_err(|e| ExecutionError::Configuration(format!("Failed to parse config file: {}", e)))
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            ExecutionError::Configuration(format!("Failed to read config file: {}", e))
+        })?;
+
+        toml::from_str(&content).map_err(|e| {
+            ExecutionError::Configuration(format!("Failed to parse config file: {}", e))
+        })
     }
 
-    pub fn load_with_env_override<P: AsRef<std::path::Path>>(config_path: P) -> Result<Self, ExecutionError> {
+    pub fn load_with_env_override<P: AsRef<std::path::Path>>(
+        config_path: P,
+    ) -> Result<Self, ExecutionError> {
         let mut config = Self::from_file(config_path)?;
         config.apply_env_overrides()?;
         config.validate()?;
@@ -215,35 +285,39 @@ impl AppConfig {
         if let Ok(endpoint) = std::env::var("SHYFT_RPC_ENDPOINT") {
             self.shyft.rpc_endpoint = endpoint;
         }
-        
+
         if let Ok(endpoint) = std::env::var("SHYFT_GRPC_ENDPOINT") {
             self.shyft.grpc_endpoint = endpoint;
         }
-        
+
         if let Ok(enabled) = std::env::var("ZEROSHOT_ENABLED") {
             self.zeroshot.enabled = enabled.to_lowercase() == "true";
         }
-        
+
         if let Ok(tip) = std::env::var("ZEROSHOT_DEFAULT_TIP_LAMPORTS") {
-            self.zeroshot.default_tip_lamports = tip.parse()
-                .map_err(|e| ExecutionError::Configuration(format!("Invalid ZEROSHOT_DEFAULT_TIP_LAMPORTS: {}", e)))?;
+            self.zeroshot.default_tip_lamports = tip.parse().map_err(|e| {
+                ExecutionError::Configuration(format!(
+                    "Invalid ZEROSHOT_DEFAULT_TIP_LAMPORTS: {}",
+                    e
+                ))
+            })?;
         }
-        
+
         if let Ok(level) = std::env::var("LOG_LEVEL") {
             self.logging.level = level;
         }
-        
+
         if let Ok(verbose) = std::env::var("VERBOSE_LOGGING") {
             self.general.verbose_logging = verbose.to_lowercase() == "true";
         }
-        
+
         // 钱包监控配置环境变量覆盖
         if let Ok(enabled) = std::env::var("WALLET_MONITORING_ENABLED") {
             if let Some(ref mut wallet_config) = self.wallet_monitoring {
                 wallet_config.enabled = enabled.to_lowercase() == "true";
             }
         }
-        
+
         if let Ok(address) = std::env::var("WALLET_MONITORING_ADDRESS") {
             if let Some(ref mut wallet_config) = self.wallet_monitoring {
                 wallet_config.wallet_address = address;
@@ -256,63 +330,102 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ExecutionError> {
         if self.general.default_slippage_bps > self.general.max_slippage_bps {
             return Err(ExecutionError::Configuration(
-                "Default slippage cannot be greater than max slippage".to_string()
+                "Default slippage cannot be greater than max slippage".to_string(),
             ));
         }
 
         if self.general.max_slippage_bps > 10000 {
             return Err(ExecutionError::Configuration(
-                "Max slippage cannot exceed 100%".to_string()
+                "Max slippage cannot exceed 100%".to_string(),
             ));
         }
 
         if self.general.network_timeout_ms < 1000 {
             return Err(ExecutionError::Configuration(
-                "Network timeout must be at least 1000ms".to_string()
+                "Network timeout must be at least 1000ms".to_string(),
             ));
         }
 
         if self.blockhash_cache.update_interval_ms < 50 {
             return Err(ExecutionError::Configuration(
-                "Blockhash cache update interval must be at least 50ms".to_string()
+                "Blockhash cache update interval must be at least 50ms".to_string(),
             ));
         }
 
         if self.blockhash_cache.max_age_seconds > 30 {
             return Err(ExecutionError::Configuration(
-                "Blockhash max age should not exceed 30 seconds".to_string()
+                "Blockhash max age should not exceed 30 seconds".to_string(),
             ));
         }
 
         if self.zeroshot.default_tip_lamports > self.zeroshot.max_tip_lamports {
             return Err(ExecutionError::Configuration(
-                "ZeroSlot default tip cannot exceed max tip".to_string()
+                "ZeroSlot default tip cannot exceed max tip".to_string(),
             ));
         }
 
         if self.pumpfun.min_sol_amount > self.pumpfun.max_sol_amount {
             return Err(ExecutionError::Configuration(
-                "PumpFun min SOL amount cannot exceed max SOL amount".to_string()
+                "PumpFun min SOL amount cannot exceed max SOL amount".to_string(),
             ));
         }
 
         if self.strategy.trading.buy_amount_lamports == 0 {
             return Err(ExecutionError::Configuration(
-                "Buy amount must be greater than 0".to_string()
+                "Buy amount must be greater than 0".to_string(),
             ));
         }
 
         if self.zeroshot.tip_accounts.accounts.is_empty() {
             return Err(ExecutionError::Configuration(
-                "ZeroSlot tip accounts cannot be empty".to_string()
+                "ZeroSlot tip accounts cannot be empty".to_string(),
             ));
         }
 
+        // 校验卖出批次配置
+        for batch in &self.strategy.trading.take_profit_batches {
+            validate_sell_batch("take_profit", batch)?;
+        }
+        for batch in &self.strategy.trading.stop_loss_batches {
+            validate_sell_batch("stop_loss", batch)?;
+        }
+
+        if let Some(tp) = self.strategy.trading.take_profit_percent {
+            if tp <= 0.0 {
+                return Err(ExecutionError::Configuration(
+                    "take_profit_percent must be greater than 0".to_string(),
+                ));
+            }
+        }
+        if let Some(sl) = self.strategy.trading.stop_loss_percent {
+            if sl <= 0.0 {
+                return Err(ExecutionError::Configuration(
+                    "stop_loss_percent must be greater than 0".to_string(),
+                ));
+            }
+        }
+
+        if self.strategy.trading.holding_duration_seconds == 0 {
+            return Err(ExecutionError::Configuration(
+                "holding_duration_seconds must be greater than 0".to_string(),
+            ));
+        }
+
+        if let Some(ref trailing) = self.strategy.trading.trailing_take_profit {
+            validate_trailing_config("trailing_take_profit", trailing)?;
+        }
+        if let Some(ref trailing) = self.strategy.trading.trailing_stop {
+            validate_trailing_config("trailing_stop", trailing)?;
+        }
+
         match self.logging.level.to_lowercase().as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {},
-            _ => return Err(ExecutionError::Configuration(
-                "Invalid log level. Must be one of: trace, debug, info, warn, error".to_string()
-            )),
+            "trace" | "debug" | "info" | "warn" | "error" => {}
+            _ => {
+                return Err(ExecutionError::Configuration(
+                    "Invalid log level. Must be one of: trace, debug, info, warn, error"
+                        .to_string(),
+                ))
+            }
         }
 
         log::info!("✅ Configuration validation passed");
@@ -321,7 +434,7 @@ impl AppConfig {
 
     pub fn get_shyft_rpc_endpoint(&self, region: Option<&str>) -> String {
         let region = region.unwrap_or(&self.regions.shyft_rpc);
-        
+
         match region {
             "ny" => self.shyft.rpc_regions.ny.clone(),
             "va" => self.shyft.rpc_regions.va.clone(),
@@ -336,7 +449,7 @@ impl AppConfig {
 
     pub fn get_shyft_grpc_endpoint(&self, region: Option<&str>) -> String {
         let region = region.unwrap_or(&self.regions.shyft_grpc);
-        
+
         match region {
             "ny" => self.shyft.grpc_regions.ny.clone(),
             "va" => self.shyft.grpc_regions.va.clone(),
@@ -353,7 +466,7 @@ impl AppConfig {
 
     pub fn get_zeroshot_endpoint(&self, region: Option<&str>) -> String {
         let region = region.unwrap_or(&self.regions.zeroshot);
-        
+
         match region {
             "ny" => self.zeroshot.regions.ny.clone(),
             "de" => self.zeroshot.regions.de.clone(),
@@ -368,11 +481,13 @@ impl AppConfig {
     }
 
     pub fn save_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<(), ExecutionError> {
-        let toml_content = toml::to_string_pretty(self)
-            .map_err(|e| ExecutionError::Configuration(format!("Failed to serialize config: {}", e)))?;
-        
-        std::fs::write(path, toml_content)
-            .map_err(|e| ExecutionError::Configuration(format!("Failed to write config file: {}", e)))
+        let toml_content = toml::to_string_pretty(self).map_err(|e| {
+            ExecutionError::Configuration(format!("Failed to serialize config: {}", e))
+        })?;
+
+        std::fs::write(path, toml_content).map_err(|e| {
+            ExecutionError::Configuration(format!("Failed to write config file: {}", e))
+        })
     }
 }
 
@@ -471,9 +586,45 @@ impl Default for AppConfig {
                 },
                 trading: TradingConfig {
                     buy_amount_lamports: 10000000,
-                    take_profit_percent: 200.0,
-                    stop_loss_percent: 50.0,
+                    take_profit_percent: Some(200.0),
+                    stop_loss_percent: Some(50.0),
                     max_positions: 1,
+                    take_profit_batches: vec![
+                        SellBatchConfig {
+                            threshold_pct: 80.0,
+                            sell_ratio: 0.5,
+                            min_hold_secs: Some(30),
+                            cooldown_secs: Some(10),
+                            label: Some("TP-80".to_string()),
+                        },
+                        SellBatchConfig {
+                            threshold_pct: 150.0,
+                            sell_ratio: 1.0,
+                            min_hold_secs: Some(60),
+                            cooldown_secs: None,
+                            label: Some("TP-150".to_string()),
+                        },
+                    ],
+                    stop_loss_batches: vec![
+                        SellBatchConfig {
+                            threshold_pct: -20.0,
+                            sell_ratio: 0.4,
+                            min_hold_secs: Some(15),
+                            cooldown_secs: Some(10),
+                            label: Some("SL-20".to_string()),
+                        },
+                        SellBatchConfig {
+                            threshold_pct: -40.0,
+                            sell_ratio: 1.0,
+                            min_hold_secs: Some(30),
+                            cooldown_secs: None,
+                            label: Some("SL-40".to_string()),
+                        },
+                    ],
+                    trailing_take_profit: None,
+                    trailing_stop: None,
+                    enable_emergency_sell: true,
+                    holding_duration_seconds: 60,
                 },
             },
             monitoring: MonitoringConfig {

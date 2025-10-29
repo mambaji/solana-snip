@@ -1,9 +1,12 @@
-use std::sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}};
-use std::time::{Duration, Instant};
-use solana_sdk::hash::Hash;
+use log::{debug, error, info, warn};
 use solana_client::rpc_client::RpcClient;
+use solana_sdk::hash::Hash;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
+use std::time::{Duration, Instant};
 use tokio::time::sleep;
-use log::{info, warn, error, debug};
 
 use crate::executor::errors::ExecutionError;
 
@@ -24,7 +27,7 @@ impl BlockhashCache {
     /// rpc_endpoint_with_auth: 包含认证信息的完整RPC端点URL
     pub fn new(rpc_endpoint_with_auth: String) -> Self {
         let rpc_client = RpcClient::new(rpc_endpoint_with_auth);
-        
+
         Self {
             cached_data: Arc::new(RwLock::new(None)),
             rpc_client,
@@ -41,30 +44,33 @@ impl BlockhashCache {
         }
 
         self.running.store(true, Ordering::Relaxed);
-        
+
         let cached_data = Arc::clone(&self.cached_data);
         let rpc_endpoint = self.rpc_client.url();
         let running = Arc::clone(&self.running);
 
         let handle = tokio::spawn(async move {
             info!("🚀 BlockhashCache background task started");
-            
+
             // 在异步任务中创建RPC客户端
             let rpc_client = RpcClient::new(rpc_endpoint);
-            
+
             while running.load(Ordering::Relaxed) {
                 match Self::fetch_latest_data(&rpc_client).await {
                     Ok((blockhash, slot)) => {
                         let now = Instant::now();
-                        
+
                         // 更新缓存
                         if let Ok(mut cache) = cached_data.write() {
                             *cache = Some((blockhash, slot, now));
-                            debug!("✅ Updated cached data: blockhash={}, slot={}", blockhash, slot);
+                            debug!(
+                                "✅ Updated cached data: blockhash={}, slot={}",
+                                blockhash, slot
+                            );
                         } else {
                             warn!("⚠️ Failed to acquire write lock for cache");
                         }
-                    }   
+                    }
                     Err(e) => {
                         error!("❌ Failed to fetch latest blockhash and slot: {}", e);
                         // 获取失败时不更新缓存，继续使用旧的（如果有的话）
@@ -74,7 +80,7 @@ impl BlockhashCache {
                 // 等待100ms后再次尝试
                 sleep(Duration::from_millis(100)).await;
             }
-            
+
             info!("🛑 BlockhashCache background task stopped");
         });
 
@@ -85,27 +91,31 @@ impl BlockhashCache {
     /// 停止后台更新任务
     pub async fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
-        
+
         if let Some(handle) = self.task_handle.take() {
             if let Err(e) = handle.await {
                 error!("Failed to stop blockhash cache task: {}", e);
             }
         }
-        
+
         info!("BlockhashCache stopped");
     }
 
     /// 获取缓存的区块哈希
     pub fn get_cached_blockhash(&self) -> Result<Hash, ExecutionError> {
-        let cache = self.cached_data.read()
+        let cache = self
+            .cached_data
+            .read()
             .map_err(|_| ExecutionError::Configuration("Failed to read cache".to_string()))?;
 
         match cache.as_ref() {
             Some((blockhash, _slot, timestamp)) => {
                 // 检查缓存是否过期（超过10秒）
                 if timestamp.elapsed().as_secs() > 10 {
-                    warn!("⚠️ Cached blockhash is stale ({:.1}s old), but using it anyway", 
-                          timestamp.elapsed().as_secs_f64());
+                    warn!(
+                        "⚠️ Cached blockhash is stale ({:.1}s old), but using it anyway",
+                        timestamp.elapsed().as_secs_f64()
+                    );
                 }
                 Ok(*blockhash)
             }
@@ -128,7 +138,9 @@ impl BlockhashCache {
 
     /// 获取缓存状态信息
     pub fn get_cache_info(&self) -> Result<CacheInfo, ExecutionError> {
-        let cache = self.cached_data.read()
+        let cache = self
+            .cached_data
+            .read()
             .map_err(|_| ExecutionError::Configuration("Failed to read cache".to_string()))?;
 
         let info = match cache.as_ref() {
@@ -154,13 +166,14 @@ impl BlockhashCache {
     /// 内部方法：获取最新区块哈希和slot
     async fn fetch_latest_data(rpc_client: &RpcClient) -> Result<(Hash, u64), ExecutionError> {
         // 并发获取blockhash和slot以提高效率
-        let (blockhash_result, slot_result) = tokio::join!(
-            async { rpc_client.get_latest_blockhash() },
-            async { rpc_client.get_slot() }
-        );
+        let (blockhash_result, slot_result) =
+            tokio::join!(async { rpc_client.get_latest_blockhash() }, async {
+                rpc_client.get_slot()
+            });
 
-        let blockhash = blockhash_result
-            .map_err(|e| ExecutionError::Network(format!("Failed to fetch latest blockhash: {}", e)))?;
+        let blockhash = blockhash_result.map_err(|e| {
+            ExecutionError::Network(format!("Failed to fetch latest blockhash: {}", e))
+        })?;
         let slot = slot_result
             .map_err(|e| ExecutionError::Network(format!("Failed to fetch current slot: {}", e)))?;
 
@@ -186,30 +199,33 @@ impl BlockhashCache {
 
         // 缓存过期或不存在时，实时获取
         warn!("🔄 Cache stale or empty, fetching fresh slot");
-        self.rpc_client.get_slot()
+        self.rpc_client
+            .get_slot()
             .map_err(|e| ExecutionError::Network(format!("Failed to fetch current slot: {}", e)))
     }
 
     /// 获取缓存的slot高度（不进行实时查询）
     pub fn get_cached_slot(&self) -> Result<u64, ExecutionError> {
-        let cache = self.cached_data.read()
+        let cache = self
+            .cached_data
+            .read()
             .map_err(|_| ExecutionError::Configuration("Failed to read cache".to_string()))?;
 
         match cache.as_ref() {
             Some((_blockhash, slot, timestamp)) => {
                 // 检查缓存是否过期（超过10秒）
                 if timestamp.elapsed().as_secs() > 10 {
-                    warn!("⚠️ Cached slot is stale ({:.1}s old), but using it anyway", 
-                          timestamp.elapsed().as_secs_f64());
+                    warn!(
+                        "⚠️ Cached slot is stale ({:.1}s old), but using it anyway",
+                        timestamp.elapsed().as_secs_f64()
+                    );
                 }
                 Ok(*slot)
             }
-            None => {
-                Err(ExecutionError::ServiceUnavailable {
-                    service: "BlockhashCache".to_string(),
-                    reason: "No cached slot available".to_string(),
-                })
-            }
+            None => Err(ExecutionError::ServiceUnavailable {
+                service: "BlockhashCache".to_string(),
+                reason: "No cached slot available".to_string(),
+            }),
         }
     }
 }
@@ -238,7 +254,7 @@ mod tests {
     async fn test_cache_creation() {
         let cache = BlockhashCache::new("https://api.mainnet-beta.solana.com".to_string());
         assert!(!cache.is_running());
-        
+
         let info = cache.get_cache_info().unwrap();
         assert!(!info.has_cache);
         assert!(info.is_stale);
@@ -247,14 +263,14 @@ mod tests {
     #[tokio::test]
     async fn test_cache_start_stop() {
         let mut cache = BlockhashCache::new("https://api.mainnet-beta.solana.com".to_string());
-        
+
         // 启动
         cache.start().unwrap();
         assert!(cache.is_running());
-        
+
         // 等待一小段时间让后台任务运行
         tokio::time::sleep(Duration::from_millis(200)).await;
-        
+
         // 停止
         cache.stop().await;
         assert!(!cache.is_running());

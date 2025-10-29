@@ -86,8 +86,52 @@ max_sol_amount = 1000000000000
 amm_program_id = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 launchpad_program_id = "F4NEaRvjuT41M3xK9xAzJzDV6QZh3GWb6MFsWiLT9MdT"
 
-# Trading Strategy
+# Trading Strategy - Token Filter Configuration
 [strategy.token_filter]
+# ========== Dev初始买入金额筛选（lamports）==========
+min_dev_buy_sol = 800000000      # 0.8 SOL
+max_dev_buy_sol = 8000000000     # 8 SOL
+
+# ========== 代币名称长度筛选 ==========
+min_name_length = 3
+max_name_length = 6
+
+# ========== 大小写要求 ==========
+require_proper_case = true       # 必须全大写或首字母大写
+
+# ========== 必须匹配至少一个类别（动物/名人/情感）==========
+require_category_match = true
+
+# ========== 动物名关键词（40个）==========
+animal_keywords = [
+    "DOGE", "PEPE", "SHIB", "CAT", "FROG", "APE", "BEAR", "BULL", "FISH", "SHARK",
+    "WOLF", "LION", "TIGER", "FOX", "PANDA", "MONKEY", "BIRD", "DUCK", "PIG", "COW",
+    "DOG", "RABBIT", "RAT", "SNAKE", "DRAGON", "HORSE", "GOAT", "CHICKEN", "EAGLE", "HAWK",
+    "OWL", "PENGUIN", "KOALA", "KANGAROO", "HIPPO", "RHINO", "GIRAFFE", "ELEPHANT", "WHALE", "DOLPHIN"
+]
+
+# ========== 名人关键词（30个）==========
+celebrity_keywords = [
+    "TRUMP", "ELON", "MUSK", "BIDEN", "PUTIN", "XI", "BEZOS", "GATES", "ZUCK", "JOBS",
+    "WARREN", "SAYLOR", "CZ", "MARS", "TESLA", "OBAMA", "HILLARY", "BERNIE", "KAMALA", "COOK",
+    "NADELLA", "PICHAI", "DORSEY", "JACK", "VITALIK", "SATOSHI", "NAKAMOTO", "WOZNIAK", "PAGE", "BRIN"
+]
+
+# ========== 情感/状态关键词（35个）==========
+emotion_keywords = [
+    "MOON", "RICH", "POOR", "HAPPY", "SAD", "ANGRY", "LOVE", "HATE", "SAFE", "MEGA",
+    "ULTRA", "SUPER", "LUCKY", "WIN", "PUMP", "GAIN", "PROFIT", "ROCKET", "FIRE", "DIAMOND",
+    "GOLD", "SILVER", "KING", "QUEEN", "BOSS", "CHAD", "ALPHA", "BETA", "OMEGA", "WILD",
+    "MAD", "CRAZY", "SAVAGE", "BASED", "DEGEN"
+]
+
+# ========== 黑名单关键词（20个）==========
+forbidden_keywords = [
+    "TEST", "SCAM", "FAKE", "RUG", "ADMIN", "CONTROL", "BOT", "SHIT", "DUMP", "FRAUD",
+    "SPAM", "JUNK", "DEBUG", "SAMPLE", "DEMO", "EXPLOIT", "HACK", "PHISH", "HONEYPOT", "PONZI"
+]
+
+# ========== 旧的筛选条件（保留兼容性）==========
 min_liquidity_sol = 100000000
 max_market_cap = 100000000000000
 min_volume_24h = 1000000000
@@ -98,6 +142,34 @@ buy_amount_lamports = 1000000
 take_profit_percent = 200.0
 stop_loss_percent = 50.0
 max_positions = 1
+holding_duration_seconds = 60
+enable_emergency_sell = true
+
+take_profit_batches = [
+    { threshold_pct = 80.0, sell_ratio = 0.5, min_hold_secs = 30, cooldown_secs = 10, label = "TP-80" },
+    { threshold_pct = 150.0, sell_ratio = 1.0, min_hold_secs = 60, label = "TP-150" }
+]
+
+stop_loss_batches = [
+    { threshold_pct = -20.0, sell_ratio = 0.4, min_hold_secs = 15, cooldown_secs = 10, label = "SL-20" },
+    { threshold_pct = -40.0, sell_ratio = 1.0, min_hold_secs = 30, label = "SL-40" }
+]
+
+[strategy.trading.trailing_take_profit]
+activate_at_pct = 120.0
+retrace_pct = 25.0
+sell_ratio = 0.6
+min_hold_secs = 60
+label = "Trailing-TP"
+cooldown_secs = 30
+
+[strategy.trading.trailing_stop]
+activate_at_pct = 0.0
+retrace_pct = 15.0
+sell_ratio = 0.5
+min_hold_secs = 30
+label = "Trailing-SL"
+cooldown_secs = 20
 
 # System Configuration
 [monitoring]

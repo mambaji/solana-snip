@@ -1,7 +1,9 @@
-pub mod shyft;
 pub mod letsbonk;
+pub mod shyft;
 pub mod wallet;
 
+pub use letsbonk::{LetsbonkMetrics, LetsbonkStream};
 pub use shyft::ShyftStream;
-pub use letsbonk::{LetsbonkStream, LetsbonkMetrics};
-pub use wallet::{WalletTransactionStream, WalletTransactionEvent, WalletInstructionType, WalletStreamMetrics};
+pub use wallet::{
+    WalletInstructionType, WalletStreamMetrics, WalletTransactionEvent, WalletTransactionStream,
+};

@@ -1,26 +1,26 @@
 use anyhow::Result;
 use dashmap::DashMap;
-use log::{info, warn, error};
+use log::{error, info, warn};
 use solana_sdk::{pubkey::Pubkey, signer::Signer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::processors::TokenEvent;
-use crate::executor::optimized_executor_manager::OptimizedExecutorManager;
-use crate::executor::traits::TransactionExecutor;
-use crate::executor::compute_budget::{DynamicComputeBudgetManager, ComputeBudgetTier};
-use crate::executor::blockhash_cache::BlockhashCache;
-use crate::utils::TokenBalanceClient;
-use crate::streams::wallet::{WalletTransactionStream, WalletTransactionEvent};
-use crate::config::StreamShyftConfig;
 use super::optimized_token_filter::OptimizedTokenFilter;
+use super::optimized_trading_strategy::{OptimizedPosition, OptimizedTradingStrategy};
 use super::StrategyConfig;
 use super::{TradeSignal, TradeSignalType};
-use super::optimized_trading_strategy::{OptimizedTradingStrategy, OptimizedPosition};
+use crate::config::StreamShyftConfig;
+use crate::executor::blockhash_cache::BlockhashCache;
+use crate::executor::compute_budget::{ComputeBudgetTier, DynamicComputeBudgetManager};
+use crate::executor::optimized_executor_manager::OptimizedExecutorManager;
+use crate::executor::traits::TransactionExecutor;
+use crate::processors::TokenEvent;
+use crate::streams::wallet::{WalletTransactionEvent, WalletTransactionStream};
+use crate::utils::TokenBalanceClient;
 
 /// 优化后的策略管理器
-/// 
+///
 /// 关键优化点：
 /// 1. 使用 DashMap 替代 RwLock<HashMap>，实现无锁并发访问
 /// 2. 使用原子计数器跟踪策略数量，避免锁竞争
@@ -31,31 +31,31 @@ use super::optimized_trading_strategy::{OptimizedTradingStrategy, OptimizedPosit
 pub struct OptimizedStrategyManager {
     /// 策略存储 - 使用 DashMap 实现无锁并发访问
     strategies: Arc<DashMap<Pubkey, Arc<OptimizedTradingStrategy>>>,
-    
+
     /// 策略计数器 - 原子操作，无锁
     strategy_count: Arc<AtomicUsize>,
-    
+
     /// 交易信号发送器
     signal_sender: mpsc::UnboundedSender<TradeSignal>,
-    
+
     /// 默认策略配置
     default_config: StrategyConfig,
-    
+
     /// 最大并发策略数量
     max_concurrent_strategies: usize,
-    
+
     /// 无状态代币过滤器（无需锁保护）
     token_filter: Arc<OptimizedTokenFilter>,
-    
+
     /// 代币余额查询客户端 - 用于获取准确的代币数量
     token_balance_client: Option<Arc<TokenBalanceClient>>,
-    
+
     /// 🆕 新增：动态计算预算管理器
     compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
-    
+
     /// 🔧 修复：策略停止通知发送器 - 用于接收策略自动停止通知
     strategy_stop_sender: mpsc::UnboundedSender<Pubkey>,
-    
+
     /// 🆕 钱包交易监控流（可选）
     wallet_transaction_stream: Option<Arc<WalletTransactionStream>>,
     /// 区块哈希缓存 - 用于区块对齐过滤
@@ -63,48 +63,29 @@ pub struct OptimizedStrategyManager {
 }
 
 impl OptimizedStrategyManager {
-    /// 创建优化的策略管理器
-    pub fn new(
-        executor_manager: Option<Arc<OptimizedExecutorManager>>,
-        default_config: Option<StrategyConfig>,
-        max_concurrent_strategies: Option<usize>,
-        token_filter: OptimizedTokenFilter,
-        compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>, // 🆕 新增参数
-        blockhash_cache: Option<Arc<BlockhashCache>>, // 区块哈希缓存参数
-    ) -> Arc<Self> {
-        Self::new_with_wallet_monitoring(
-            executor_manager,
-            default_config, 
-            max_concurrent_strategies,
-            token_filter,
-            compute_budget_manager,
-            None,  // 默认不启用钱包监控
-            blockhash_cache,
-        )
-    }
-    
     /// 创建带钱包监控的优化策略管理器
-    pub fn new_with_wallet_monitoring(
+    pub fn new(
         executor_manager: Option<Arc<OptimizedExecutorManager>>,
         default_config: Option<StrategyConfig>,
         max_concurrent_strategies: Option<usize>,
         token_filter: OptimizedTokenFilter,
         compute_budget_manager: Option<Arc<DynamicComputeBudgetManager>>,
         wallet_monitoring_config: Option<(StreamShyftConfig, Pubkey)>, // 新增参数：(配置, 钱包地址)
-        blockhash_cache: Option<Arc<BlockhashCache>>, // 区块哈希缓存参数
+        blockhash_cache: Option<Arc<BlockhashCache>>,                  // 区块哈希缓存参数
     ) -> Arc<Self> {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
-        
+
         // 🔧 修复：创建策略停止通知通道
         let (strategy_stop_tx, mut strategy_stop_rx) = mpsc::unbounded_channel();
-        
+
         // 尝试创建代币余额查询客户端 - 增加详细的环境检查
         let token_balance_client = match TokenBalanceClient::from_env() {
             Ok(client) => {
                 info!("✅ 代币余额查询客户端初始化成功");
                 // 验证 API 密钥和端点配置
-                if let Ok(api_key) = std::env::var("SHYFT_RPC_API_KEY")
-                    .or_else(|_| std::env::var("SHYFT_API_KEY")) {
+                if let Ok(api_key) =
+                    std::env::var("SHYFT_RPC_API_KEY").or_else(|_| std::env::var("SHYFT_API_KEY"))
+                {
                     info!("   🔑 API密钥: {}...", &api_key[..8.min(api_key.len())]);
                 }
                 if let Ok(endpoint) = std::env::var("SHYFT_RPC_ENDPOINT") {
@@ -124,7 +105,7 @@ impl OptimizedStrategyManager {
                 None
             }
         };
-        
+
         // 🆕 记录计算预算管理器状态
         if let Some(ref cb_manager) = compute_budget_manager {
             info!("✅ 计算预算管理器已集成到策略管理器");
@@ -133,23 +114,34 @@ impl OptimizedStrategyManager {
         } else {
             warn!("⚠️ 未提供计算预算管理器，将使用默认预算设置");
         }
-        
+
         // 🆕 创建钱包交易监控流（如果配置了）
-        let wallet_transaction_stream = if let Some((config, wallet_address)) = wallet_monitoring_config {
-            info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
-            Some(Arc::new(WalletTransactionStream::new(config, wallet_address)))
-        } else {
-            info!("⚠️ 未启用钱包交易监控");
-            None
-        };
+        let wallet_transaction_stream =
+            if let Some((config, wallet_address)) = wallet_monitoring_config {
+                info!("✅ 启用钱包交易监控，地址: {}", wallet_address);
+                Some(Arc::new(WalletTransactionStream::new(
+                    config,
+                    wallet_address,
+                )))
+            } else {
+                info!("⚠️ 未启用钱包交易监控");
+                None
+            };
         // 记录区块哈希缓存状态
         if let Some(ref cache) = blockhash_cache {
             info!("✅ 区块哈希缓存已集成到策略管理器，用于区块对齐过滤");
-            info!("   运行状态: {}", if cache.is_running() { "正在运行" } else { "未运行" });
+            info!(
+                "   运行状态: {}",
+                if cache.is_running() {
+                    "正在运行"
+                } else {
+                    "未运行"
+                }
+            );
         } else {
             warn!("⚠️ 未提供区块哈希缓存，将跳过区块对齐检查");
         }
-        
+
         let manager = Arc::new(Self {
             strategies: Arc::new(DashMap::new()),
             strategy_count: Arc::new(AtomicUsize::new(0)),
@@ -158,12 +150,12 @@ impl OptimizedStrategyManager {
             max_concurrent_strategies: max_concurrent_strategies.unwrap_or(10),
             token_filter: Arc::new(token_filter),
             token_balance_client,
-            compute_budget_manager, // 🆕 设置计算预算管理器
+            compute_budget_manager,                 // 🆕 设置计算预算管理器
             strategy_stop_sender: strategy_stop_tx, // 🔧 修复：设置策略停止通知发送器
-            wallet_transaction_stream, // 🆕 设置钱包监控流
-            blockhash_cache, // 设置区块哈希缓存
+            wallet_transaction_stream,              // 🆕 设置钱包监控流
+            blockhash_cache,                        // 设置区块哈希缓存
         });
-        
+
         // 启动信号处理循环
         let manager_clone: Arc<OptimizedStrategyManager> = manager.clone();
         tokio::spawn(async move {
@@ -171,18 +163,20 @@ impl OptimizedStrategyManager {
             while let Some(signal) = signal_rx.recv().await {
                 // 🆕 在处理信号前应用计算预算设置
                 let enhanced_signal = manager_clone.apply_compute_budget_to_signal(signal);
-                
+
                 if let Err(e) = Self::process_trade_signal(
                     enhanced_signal,
                     executor_manager.clone(),
-                    Some(manager_clone.clone())
-                ).await {
+                    Some(manager_clone.clone()),
+                )
+                .await
+                {
                     error!("❌ 处理交易信号失败: {}", e);
                 }
             }
             info!("🔚 交易信号处理循环已结束");
         });
-        
+
         // 🔧 修复：启动策略停止通知处理循环
         let manager_clone_for_stop = manager.clone();
         tokio::spawn(async move {
@@ -195,40 +189,45 @@ impl OptimizedStrategyManager {
             }
             info!("🔚 策略停止通知处理循环已结束");
         });
-        
+
         // 🆕 启动钱包交易监控（如果启用）
         if let Some(ref wallet_stream) = manager.wallet_transaction_stream {
             let wallet_stream_clone = Arc::clone(wallet_stream);
             let manager_clone_for_wallet = manager.clone();
             tokio::spawn(async move {
                 info!("🔄 启动钱包交易监控流");
-                if let Err(e) = wallet_stream_clone.start_streaming(move |event| {
-                    // 处理钱包交易事件
-                    if let Err(e) = manager_clone_for_wallet.handle_wallet_transaction_event(event) {
-                        error!("❌ 处理钱包交易事件失败: {}", e);
-                    }
-                    Ok(())
-                }).await {
+                if let Err(e) = wallet_stream_clone
+                    .start_streaming(move |event| {
+                        // 处理钱包交易事件
+                        if let Err(e) =
+                            manager_clone_for_wallet.handle_wallet_transaction_event(event)
+                        {
+                            error!("❌ 处理钱包交易事件失败: {}", e);
+                        }
+                        Ok(())
+                    })
+                    .await
+                {
                     error!("❌ 钱包交易监控流失败: {}", e);
                 }
             });
         }
-        
+
         manager
     }
-    
+
     /// 🆕 为TradeSignal设置计算预算参数
     pub fn apply_compute_budget_to_signal(&self, mut signal: TradeSignal) -> TradeSignal {
         if let Some(ref cb_manager) = self.compute_budget_manager {
             let is_buy = matches!(signal.signal_type, TradeSignalType::Buy);
-            
+
             // 设置计算单元数
             let compute_units = if is_buy {
                 cb_manager.config.pumpfun_buy_cu
             } else {
                 cb_manager.config.pumpfun_sell_cu
             };
-            
+
             // 根据信号优先级和类型选择费用档位
             let priority_fee_tier = match (&signal.priority, is_buy) {
                 (crate::strategy::SignalPriority::Critical, _) => {
@@ -244,13 +243,15 @@ impl OptimizedStrategyManager {
                     cb_manager.get_default_sell_tier()
                 }
             };
-            
-            info!("⚡ 应用计算预算: 操作={}, CU={}, 档位={}, 信号优先级={:?}", 
-                  if is_buy { "买入" } else { "卖出" }, 
-                  compute_units, 
-                  priority_fee_tier.as_str(),
-                  signal.priority);
-            
+
+            info!(
+                "⚡ 应用计算预算: 操作={}, CU={}, 档位={}, 信号优先级={:?}",
+                if is_buy { "买入" } else { "卖出" },
+                compute_units,
+                priority_fee_tier.as_str(),
+                signal.priority
+            );
+
             // 更新signal的计算预算字段
             signal = signal.with_compute_budget(compute_units, priority_fee_tier);
         } else {
@@ -258,10 +259,14 @@ impl OptimizedStrategyManager {
             // 使用默认设置
             let is_buy = matches!(signal.signal_type, TradeSignalType::Buy);
             let compute_units = if is_buy { 68888 } else { 58888 };
-            let tier = if is_buy { ComputeBudgetTier::Priority } else { ComputeBudgetTier::Express };
+            let tier = if is_buy {
+                ComputeBudgetTier::Priority
+            } else {
+                ComputeBudgetTier::Express
+            };
             signal = signal.with_compute_budget(compute_units, tier);
         }
-        
+
         signal
     }
 
@@ -275,13 +280,13 @@ impl OptimizedStrategyManager {
 
             // 原子减少计数器
             self.strategy_count.fetch_sub(1, Ordering::Release);
-            
+
             // 停止策略
             info!("⏹️ 停止优化策略: mint={}", mint);
             if let Err(e) = strategy_arc.stop().await {
                 error!("❌ 停止策略失败: {}", e);
             }
-            
+
             info!("✅ 策略已停止并移除");
         } else {
             warn!("⚠️ 未找到代币 {} 的活跃策略", mint);
@@ -291,7 +296,7 @@ impl OptimizedStrategyManager {
     }
 
     /// 处理代币事件 - 高性能版本
-    /// 
+    ///
     /// 优化点：
     /// 1. 无锁读取现有策略
     /// 2. 无状态代币评估
@@ -306,14 +311,17 @@ impl OptimizedStrategyManager {
         };
 
         // 🆕 区块对齐检查 - 在处理代币创建事件前进行区块对齐过滤
-        if matches!(event.transaction_type, crate::processors::TransactionType::TokenCreation) {
+        if matches!(
+            event.transaction_type,
+            crate::processors::TransactionType::TokenCreation
+        ) {
             if let Some(ref blockhash_cache) = self.blockhash_cache {
                 if let Some(event_block_height) = event.block_height {
                     match blockhash_cache.get_current_slot().await {
                         Ok(current_slot) => {
                             let block_diff = current_slot.saturating_sub(event_block_height);
                             const MAX_BLOCK_DIFF: u64 = 1000; // 最大允许相差10个区块
-                            
+
                             if block_diff > MAX_BLOCK_DIFF {
                                 info!("❌ 区块对齐检查失败: mint={}, 事件区块={}, 当前区块={}, 相差={} (超过{})", 
                                       mint, event_block_height, current_slot, block_diff, MAX_BLOCK_DIFF);
@@ -348,29 +356,35 @@ impl OptimizedStrategyManager {
         }
 
         // 仅处理代币创建事件
-        if !matches!(event.transaction_type, crate::processors::TransactionType::TokenCreation) {
+        if !matches!(
+            event.transaction_type,
+            crate::processors::TransactionType::TokenCreation
+        ) {
             return Ok(());
         }
 
         // 使用无状态过滤器进行快速评估
         let filter_result = self.token_filter.evaluate_token_fast(event);
-        
+
         if filter_result.passed {
             info!("🎯 ✅ 代币通过优化筛选!");
             info!("   ✅ 匹配条件: {:?}", filter_result.matched_criteria);
-            
+
             info!("🚀 符合狙击条件 - 创建优化交易策略!");
-            
+
             // 🔧 改进：创建包含价格信息的策略配置
             let strategy_config = self.default_config.clone();
-            
+
             // 如果有价格信息，可以基于价格动态调整买入策略
             if let Some((price, _)) = &price_info {
                 // 基于价格调整买入金额（可选的风险管理）
                 let sol_amount_f64 = strategy_config.buy_amount_lamports as f64 / 1_000_000_000.0;
-                info!("💡 基于价格 {:.9} SOL/token 调整策略，买入金额: {:.4} SOL", price, sol_amount_f64);
+                info!(
+                    "💡 基于价格 {:.9} SOL/token 调整策略，买入金额: {:.4} SOL",
+                    price, sol_amount_f64
+                );
             }
-            
+
             // 🔧 新增：提取创建者地址
             let creator_addr = if let Some(creator_str) = &event.creator_wallet {
                 match creator_str.parse::<Pubkey>() {
@@ -387,17 +401,28 @@ impl OptimizedStrategyManager {
                 warn!("⚠️ 事件中缺少创建者地址信息");
                 None
             };
-            
+
             // 克隆 price_info 用于后续使用
             let price_info_clone = price_info.clone();
-            
-            match self.create_strategy_for_token(mint, Some(strategy_config), price_info_clone.clone(), creator_addr).await {
+
+            match self
+                .create_strategy_for_token(
+                    mint,
+                    Some(strategy_config),
+                    price_info_clone.clone(),
+                    creator_addr,
+                )
+                .await
+            {
                 Ok(_) => {
                     info!("🎉 ✅ 优化交易策略创建成功!");
                     info!("   🪙 代币地址: {}", mint);
                     info!("   🤖 策略将自动处理买入和卖出交易");
                     if let Some((price, source)) = &price_info_clone {
-                        info!("   💰 创建时价格: {:.9} SOL/token (来源: {})", price, source);
+                        info!(
+                            "   💰 创建时价格: {:.9} SOL/token (来源: {})",
+                            price, source
+                        );
                     }
                 }
                 Err(e) => {
@@ -410,7 +435,10 @@ impl OptimizedStrategyManager {
                 }
             }
         } else {
-            info!("❌ 代币未通过优化筛选: mint={}, 原因={}", mint, filter_result.reason);
+            info!(
+                "❌ 代币未通过优化筛选: mint={}, 原因={}",
+                mint, filter_result.reason
+            );
         }
         Ok(())
     }
@@ -420,15 +448,15 @@ impl OptimizedStrategyManager {
         if let (Some(sol_amount), Some(token_amount)) = (event.sol_amount, event.token_amount) {
             if token_amount > 0 {
                 let raw_price = sol_amount as f64 / token_amount as f64;
-                
+
                 // 根据检测方法和交易类型调整价格
                 let (adjusted_price, source) = match event.detection_method.as_str() {
                     // PumpFun 协议
                     s if s.contains("pumpfun") => {
                         let price = match event.transaction_type {
-                            crate::processors::TransactionType::Buy => raw_price * 0.95,    // max_cost 的95%
-                            crate::processors::TransactionType::Sell => raw_price * 1.05,   // min_output 的105%
-                            _ => raw_price
+                            crate::processors::TransactionType::Buy => raw_price * 0.95, // max_cost 的95%
+                            crate::processors::TransactionType::Sell => raw_price * 1.05, // min_output 的105%
+                            _ => raw_price,
                         };
                         (price, format!("PumpFun-{:?}", event.transaction_type))
                     }
@@ -437,25 +465,25 @@ impl OptimizedStrategyManager {
                         let price = match event.transaction_type {
                             crate::processors::TransactionType::Buy => {
                                 if s.contains("Exact In") {
-                                    raw_price * 1.02  // exact_in 稍微上调
+                                    raw_price * 1.02 // exact_in 稍微上调
                                 } else {
-                                    raw_price * 0.98  // exact_out 稍微下调
+                                    raw_price * 0.98 // exact_out 稍微下调
                                 }
                             }
                             crate::processors::TransactionType::Sell => {
                                 if s.contains("Exact In") {
-                                    raw_price * 0.98  // exact_in 稍微下调
+                                    raw_price * 0.98 // exact_in 稍微下调
                                 } else {
-                                    raw_price * 1.02  // exact_out 稍微上调
+                                    raw_price * 1.02 // exact_out 稍微上调
                                 }
                             }
-                            _ => raw_price
+                            _ => raw_price,
                         };
                         (price, format!("Raydium-{:?}", event.transaction_type))
                     }
-                    _ => (raw_price, "Unknown".to_string())
+                    _ => (raw_price, "Unknown".to_string()),
                 };
-                
+
                 Some((adjusted_price, source))
             } else {
                 None
@@ -475,7 +503,10 @@ impl OptimizedStrategyManager {
         // 原子检查策略数量限制，无锁操作
         let current_count = self.strategy_count.load(Ordering::Acquire);
         if current_count >= self.max_concurrent_strategies {
-            warn!("⚠️ 已达到最大并发策略数量限制 ({})", self.max_concurrent_strategies);
+            warn!(
+                "⚠️ 已达到最大并发策略数量限制 ({})",
+                self.max_concurrent_strategies
+            );
             return Err(anyhow::anyhow!("超过最大并发策略数量限制"));
         }
 
@@ -487,11 +518,11 @@ impl OptimizedStrategyManager {
 
         // 创建新策略
         let strategy_config = config.unwrap_or_else(|| self.default_config.clone());
-        
+
         // 克隆 price_info 和 creator 用于显示日志
         let price_info_display = price_info.clone();
         let creator_display = creator;
-        
+
         let strategy = OptimizedTradingStrategy::new_with_price_and_creator(
             mint,
             strategy_config,
@@ -501,7 +532,7 @@ impl OptimizedStrategyManager {
         );
 
         let strategy_id = strategy.id.clone();
-        
+
         info!("🎯 创建新的优化交易策略: {}", strategy_id);
         info!("   🪙 代币地址: {}", mint);
         if let Some((price, source)) = price_info_display {
@@ -512,11 +543,16 @@ impl OptimizedStrategyManager {
         }
 
         // 🔧 修复：为策略设置停止通知发送器
-        strategy.set_strategy_stop_notifier(self.strategy_stop_sender.clone()).await;
+        strategy
+            .set_strategy_stop_notifier(self.strategy_stop_sender.clone())
+            .await;
 
         // 🆕 注册到钱包监控
         let strategy_arc = Arc::new(strategy);
-        if let Err(e) = self.register_mint_for_monitoring(mint, strategy_arc.clone()).await {
+        if let Err(e) = self
+            .register_mint_for_monitoring(mint, strategy_arc.clone())
+            .await
+        {
             warn!("⚠️ 注册mint到钱包监控失败: {}", e);
         }
 
@@ -535,7 +571,7 @@ impl OptimizedStrategyManager {
                 info!("✅ 优化策略 {} 已创建并启动", strategy_id);
             }
         }
-        
+
         Ok(strategy_id)
     }
     pub async fn create_strategy_for_token_with_price(
@@ -547,7 +583,10 @@ impl OptimizedStrategyManager {
         // 原子检查策略数量限制，无锁操作
         let current_count = self.strategy_count.load(Ordering::Acquire);
         if current_count >= self.max_concurrent_strategies {
-            warn!("⚠️ 已达到最大并发策略数量限制 ({})", self.max_concurrent_strategies);
+            warn!(
+                "⚠️ 已达到最大并发策略数量限制 ({})",
+                self.max_concurrent_strategies
+            );
             return Err(anyhow::anyhow!("超过最大并发策略数量限制"));
         }
 
@@ -559,10 +598,10 @@ impl OptimizedStrategyManager {
 
         // 创建新策略
         let strategy_config = config.unwrap_or_else(|| self.default_config.clone());
-        
+
         // 克隆 price_info 用于显示日志
         let price_info_display = price_info.clone();
-        
+
         let strategy = OptimizedTradingStrategy::new_with_price(
             mint,
             strategy_config,
@@ -571,7 +610,7 @@ impl OptimizedStrategyManager {
         );
 
         let strategy_id = strategy.id.clone();
-        
+
         info!("🎯 创建新的优化交易策略: {}", strategy_id);
         info!("   🪙 代币地址: {}", mint);
         if let Some((price, source)) = price_info_display {
@@ -579,11 +618,16 @@ impl OptimizedStrategyManager {
         }
 
         // 🔧 修复：为策略设置停止通知发送器
-        strategy.set_strategy_stop_notifier(self.strategy_stop_sender.clone()).await;
+        strategy
+            .set_strategy_stop_notifier(self.strategy_stop_sender.clone())
+            .await;
 
         // 🆕 注册到钱包监控
         let strategy_arc = Arc::new(strategy);
-        if let Err(e) = self.register_mint_for_monitoring(mint, strategy_arc.clone()).await {
+        if let Err(e) = self
+            .register_mint_for_monitoring(mint, strategy_arc.clone())
+            .await
+        {
             warn!("⚠️ 注册mint到钱包监控失败: {}", e);
         }
 
@@ -602,7 +646,7 @@ impl OptimizedStrategyManager {
                 info!("✅ 优化策略 {} 已创建并启动", strategy_id);
             }
         }
-        
+
         Ok(strategy_id)
     }
 
@@ -639,9 +683,18 @@ impl OptimizedStrategyManager {
         let strategy_count = self.get_active_strategy_count();
 
         info!("📊 优化策略管理器状态报告");
-        info!("   🎯 活跃策略数量: {}/{}", strategy_count, self.max_concurrent_strategies);
-        info!("   💰 默认买入金额: {:.4} SOL", self.default_config.buy_amount_lamports as f64 / 1_000_000_000.0);
-        info!("   ⏱️ 默认持仓时长: {}秒", self.default_config.holding_duration_seconds);
+        info!(
+            "   🎯 活跃策略数量: {}/{}",
+            strategy_count, self.max_concurrent_strategies
+        );
+        info!(
+            "   💰 默认买入金额: {:.4} SOL",
+            self.default_config.buy_amount_lamports as f64 / 1_000_000_000.0
+        );
+        info!(
+            "   ⏱️ 默认持仓时长: {}秒",
+            self.default_config.holding_duration_seconds
+        );
         info!("   🚀 使用优化架构: DashMap + 无状态过滤器");
 
         if strategy_count > 0 {
@@ -663,9 +716,15 @@ impl OptimizedStrategyManager {
         executor_manager: Option<Arc<OptimizedExecutorManager>>,
         _strategy_manager: Option<Arc<OptimizedStrategyManager>>,
     ) -> Result<()> {
-        info!("📨 处理优化交易信号: {:?} - {}", signal.signal_type, signal.reason);
+        info!(
+            "📨 处理优化交易信号: {:?} - {}",
+            signal.signal_type, signal.reason
+        );
         info!("   🪙 代币: {}", signal.mint);
-        info!("   💰 金额: {:.4} SOL", signal.sol_amount as f64 / 1_000_000_000.0);
+        info!(
+            "   💰 金额: {:.4} SOL",
+            signal.sol_amount as f64 / 1_000_000_000.0
+        );
         info!("   ⏰ 优先级: {:?}", signal.priority);
 
         // 🔧 简化：统一使用基础验证，策略层面已做持仓检查
@@ -691,7 +750,10 @@ impl OptimizedStrategyManager {
         let execution_strategy = executor.create_executor();
         let _is_buy = matches!(signal.signal_type, TradeSignalType::Buy);
 
-        match executor.execute_trade(trade_params, execution_strategy).await {
+        match executor
+            .execute_trade(trade_params, execution_strategy)
+            .await
+        {
             Ok(result) => {
                 info!("✅ 优化交易信号执行成功");
                 info!("   📝 签名: {}", result.signature);
@@ -713,7 +775,7 @@ impl OptimizedStrategyManager {
     /// 停止所有策略 - 优化版本
     pub async fn stop_all_strategies(&self) -> Result<()> {
         info!("⏹️ 停止所有优化策略");
-        
+
         let strategy_count = self.get_active_strategy_count();
         if strategy_count == 0 {
             info!("📭 没有活跃策略需要停止");
@@ -723,7 +785,9 @@ impl OptimizedStrategyManager {
         info!("🛑 正在停止 {} 个优化策略", strategy_count);
 
         // 收集所有策略的引用
-        let strategies_to_stop: Vec<_> = self.strategies.iter()
+        let strategies_to_stop: Vec<_> = self
+            .strategies
+            .iter()
             .map(|entry| (*entry.key(), entry.value().clone()))
             .collect();
 
@@ -740,11 +804,11 @@ impl OptimizedStrategyManager {
 
         // 并发停止所有策略
         let mut stop_tasks = Vec::new();
-        
+
         for (mint, strategy_arc) in strategies_to_stop {
             let stop_task = tokio::spawn(async move {
                 info!("⏹️ 停止优化策略: mint={}", mint);
-                
+
                 if let Err(e) = strategy_arc.stop().await {
                     error!("❌ 停止策略失败: {}", e);
                 }
@@ -773,11 +837,12 @@ impl OptimizedStrategyManager {
         // 🔧 修复：统一从配置管理器获取钱包公钥，确保一致性
         if let Ok(private_key_str) = std::env::var("WALLET_PRIVATE_KEY") {
             if let Ok(private_key_bytes) = bs58::decode(&private_key_str).into_vec() {
-                if let Ok(keypair) = solana_sdk::signature::Keypair::from_bytes(&private_key_bytes) {
+                if let Ok(keypair) = solana_sdk::signature::Keypair::from_bytes(&private_key_bytes)
+                {
                     return Some(keypair.pubkey());
                 }
             }
-            
+
             // 🔧 新增：支持JSON数组格式的私钥
             if private_key_str.starts_with('[') && private_key_str.ends_with(']') {
                 if let Ok(bytes) = serde_json::from_str::<Vec<u8>>(&private_key_str) {
@@ -789,13 +854,17 @@ impl OptimizedStrategyManager {
                 }
             }
         }
-        
+
         warn!("⚠️ 无法获取钱包公钥，请检查 WALLET_PRIVATE_KEY 环境变量");
         None
     }
 
     /// 🆕 注册mint到钱包监控
-    pub async fn register_mint_for_monitoring(&self, mint: Pubkey, strategy: Arc<OptimizedTradingStrategy>) -> Result<()> {
+    pub async fn register_mint_for_monitoring(
+        &self,
+        mint: Pubkey,
+        strategy: Arc<OptimizedTradingStrategy>,
+    ) -> Result<()> {
         if let Some(ref wallet_stream) = self.wallet_transaction_stream {
             wallet_stream.register_mint(mint, strategy).await;
             info!("✅ mint {} 已注册到钱包监控", mint);
@@ -817,16 +886,18 @@ impl OptimizedStrategyManager {
     /// 🆕 处理钱包交易事件 - 直接处理，不转换为TokenEvent
     pub fn handle_wallet_transaction_event(&self, event: WalletTransactionEvent) -> Result<()> {
         let mint = event.mint;
-        
-        info!("💫 收到钱包交易事件: {} | {} | SOL变化: {}, Token变化: {}", 
-              match event.instruction_type {
-                  crate::streams::wallet::WalletInstructionType::Buy => "BUY",
-                  crate::streams::wallet::WalletInstructionType::Sell => "SELL",
-                  crate::streams::wallet::WalletInstructionType::Unknown => "UNKNOWN",
-              },
-              mint,
-              event.sol_change,
-              event.token_change);
+
+        info!(
+            "💫 收到钱包交易事件: {} | {} | SOL变化: {}, Token变化: {}",
+            match event.instruction_type {
+                crate::streams::wallet::WalletInstructionType::Buy => "BUY",
+                crate::streams::wallet::WalletInstructionType::Sell => "SELL",
+                crate::streams::wallet::WalletInstructionType::Unknown => "UNKNOWN",
+            },
+            mint,
+            event.sol_change,
+            event.token_change
+        );
 
         // 查找对应的策略
         if let Some(strategy) = self.strategies.get(&mint) {
@@ -834,7 +905,10 @@ impl OptimizedStrategyManager {
             let strategy_clone = strategy.clone();
             let event_clone = event.clone();
             tokio::spawn(async move {
-                if let Err(e) = strategy_clone.handle_wallet_transaction_event(event_clone).await {
+                if let Err(e) = strategy_clone
+                    .handle_wallet_transaction_event(event_clone)
+                    .await
+                {
                     error!("❌ 策略处理钱包交易事件失败: {}", e);
                 }
             });
@@ -844,24 +918,32 @@ impl OptimizedStrategyManager {
 
         Ok(())
     }
-
 }
 
 /// 优化的策略管理器统计信息
 #[derive(Debug, Default)]
 pub struct OptimizedStrategyManagerStats {
     pub total_strategies: usize,
-    pub memory_efficiency_improvement: f64,  // 内存效率提升比例
-    pub lock_contention_reduction: f64,      // 锁竞争减少比例
-    pub throughput_improvement: f64,         // 吞吐量提升比例
+    pub memory_efficiency_improvement: f64, // 内存效率提升比例
+    pub lock_contention_reduction: f64,     // 锁竞争减少比例
+    pub throughput_improvement: f64,        // 吞吐量提升比例
 }
 
 impl OptimizedStrategyManagerStats {
     pub fn print(&self) {
         info!("📊 优化策略管理器统计:");
         info!("   🎯 总策略数: {}", self.total_strategies);
-        info!("   🚀 内存效率提升: {:.1}%", self.memory_efficiency_improvement * 100.0);
-        info!("   🔓 锁竞争减少: {:.1}%", self.lock_contention_reduction * 100.0);
-        info!("   📈 吞吐量提升: {:.1}%", self.throughput_improvement * 100.0);
+        info!(
+            "   🚀 内存效率提升: {:.1}%",
+            self.memory_efficiency_improvement * 100.0
+        );
+        info!(
+            "   🔓 锁竞争减少: {:.1}%",
+            self.lock_contention_reduction * 100.0
+        );
+        info!(
+            "   📈 吞吐量提升: {:.1}%",
+            self.throughput_improvement * 100.0
+        );
     }
 }

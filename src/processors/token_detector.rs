@@ -15,7 +15,7 @@ pub struct TransactionData {
 pub fn is_program_transaction(tx: &VersionedTransaction, program_id: &Pubkey) -> bool {
     let msg = &tx.message;
     let keys = msg.static_account_keys();
-    
+
     for instr in msg.instructions() {
         let program_key = keys[instr.program_id_index as usize];
         if program_key == *program_id {
@@ -48,12 +48,17 @@ impl TokenDetector {
         }
 
         if let Some(mint) = self.extract_mint_from_create(&tx_data.transaction) {
-            let signature = tx_data.transaction.signatures
+            let signature = tx_data
+                .transaction
+                .signatures
                 .get(0)
                 .map(|s| s.to_string())
                 .unwrap_or_default();
 
-            debug!("Detected token creation: mint={}, slot={}", mint, tx_data.slot);
+            debug!(
+                "Detected token creation: mint={}, slot={}",
+                mint, tx_data.slot
+            );
 
             return Some(TokenCreationEvent {
                 mint,

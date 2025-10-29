@@ -93,9 +93,37 @@ Main configuration file: `config.toml`
 ```toml
 [strategy.trading]
 buy_amount_lamports = 1000000        # Buy amount in lamports (0.001 SOL)
-take_profit_percent = 200.0          # Take profit at 200% gain
-stop_loss_percent = 50.0             # Stop loss at 50% loss
+take_profit_percent = 200.0          # Fallback take profit when batches empty
+stop_loss_percent = 50.0             # Fallback stop loss when batches empty
 max_positions = 1                    # Maximum concurrent positions
+holding_duration_seconds = 60        # Timed emergency sell guard
+enable_emergency_sell = true         # Allow emergency sell when price missing
+
+take_profit_batches = [
+    { threshold_pct = 80.0, sell_ratio = 0.5, min_hold_secs = 30, cooldown_secs = 10, label = "TP-80" },
+    { threshold_pct = 150.0, sell_ratio = 1.0, min_hold_secs = 60, label = "TP-150" }
+]
+
+stop_loss_batches = [
+    { threshold_pct = -20.0, sell_ratio = 0.4, min_hold_secs = 15, cooldown_secs = 10, label = "SL-20" },
+    { threshold_pct = -40.0, sell_ratio = 1.0, min_hold_secs = 30, label = "SL-40" }
+]
+
+[strategy.trading.trailing_take_profit]
+activate_at_pct = 120.0
+retrace_pct = 25.0
+sell_ratio = 0.6
+min_hold_secs = 60
+label = "Trailing-TP"
+cooldown_secs = 30
+
+[strategy.trading.trailing_stop]
+activate_at_pct = 0.0
+retrace_pct = 15.0
+sell_ratio = 0.5
+min_hold_secs = 30
+label = "Trailing-SL"
+cooldown_secs = 20
 
 [strategy.token_filter]
 min_liquidity_sol = 100000000        # Minimum liquidity (0.1 SOL)
@@ -311,4 +339,3 @@ SOFTWARE.
 **⭐ If this project helps you, please give it a star!**
 
 **🔗 [Switch to Chinese Version (切换到中文版)](./readme.md)**
-

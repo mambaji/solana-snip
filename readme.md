@@ -78,9 +78,37 @@ cargo run --release
 ```toml
 [strategy.trading]
 buy_amount_lamports = 1000000        # 购买金额（lamports）
-take_profit_percent = 200.0          # 止盈百分比
-stop_loss_percent = 50.0             # 止损百分比
-max_positions = 1                    # 最大持仓数量
+take_profit_percent = 200.0          # 批次为空时回退使用
+stop_loss_percent = 50.0             # 批次为空时回退使用
+max_positions = 1                    # 最大并发持仓
+holding_duration_seconds = 60        # 持仓时间兜底
+enable_emergency_sell = true         # 允许紧急卖出
+
+take_profit_batches = [
+    { threshold_pct = 80.0, sell_ratio = 0.5, min_hold_secs = 30, cooldown_secs = 10, label = "TP-80" },
+    { threshold_pct = 150.0, sell_ratio = 1.0, min_hold_secs = 60, label = "TP-150" }
+]
+
+stop_loss_batches = [
+    { threshold_pct = -20.0, sell_ratio = 0.4, min_hold_secs = 15, cooldown_secs = 10, label = "SL-20" },
+    { threshold_pct = -40.0, sell_ratio = 1.0, min_hold_secs = 30, label = "SL-40" }
+]
+
+[strategy.trading.trailing_take_profit]
+activate_at_pct = 120.0
+retrace_pct = 25.0
+sell_ratio = 0.6
+min_hold_secs = 60
+label = "Trailing-TP"
+cooldown_secs = 30
+
+[strategy.trading.trailing_stop]
+activate_at_pct = 0.0
+retrace_pct = 15.0
+sell_ratio = 0.5
+min_hold_secs = 30
+label = "Trailing-SL"
+cooldown_secs = 20
 
 [strategy.token_filter]
 min_liquidity_sol = 100000000        # 最小流动性
@@ -138,4 +166,3 @@ MIT License
 **⭐ 如果这个项目对你有帮助，请给个 Star！**
 
 **🔗 [Switch to English Version (切换到英文版)](./README_EN.md)**
-

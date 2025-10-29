@@ -1,18 +1,16 @@
-use solana_sdk::{
-    instruction::Instruction,
-    compute_budget::ComputeBudgetInstruction,
-    pubkey::Pubkey,
-};
-use solana_client::rpc_client::RpcClient;
-use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex};
 use log::{debug, info, warn};
-use tokio::time::interval;
-use std::str::FromStr;
 use serde::{Deserialize, Serialize};
+use solana_client::rpc_client::RpcClient;
+use solana_sdk::{
+    compute_budget::ComputeBudgetInstruction, instruction::Instruction, pubkey::Pubkey,
+};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::time::interval;
 
 /// PumpFun 固定计算单元配置 - 将被配置文件覆盖
-pub const PUMPFUN_BUY_CU: u32 = 120000;  // 基于对比分析，提供更大安全边距以应对各种链上状态
+pub const PUMPFUN_BUY_CU: u32 = 120000; // 基于对比分析，提供更大安全边距以应对各种链上状态
 pub const PUMPFUN_SELL_CU: u32 = 68888;
 
 /// 计算预算档位枚举
@@ -42,7 +40,7 @@ impl ComputeBudgetTier {
             _ => Err(format!("未知的计算预算档位: {}", s)),
         }
     }
-    
+
     /// 转为字符串
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -82,11 +80,11 @@ pub struct PumpFunTxConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeeTiers {
-    pub economy: u8,    // P25
-    pub standard: u8,   // P50
-    pub priority: u8,   // P75
-    pub express: u8,    // P90
-    pub lightning: u8,  // P95
+    pub economy: u8,   // P25
+    pub standard: u8,  // P50
+    pub priority: u8,  // P75
+    pub express: u8,   // P90
+    pub lightning: u8, // P95
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,11 +98,11 @@ pub struct DefaultTiers {
 #[derive(Debug, Clone)]
 pub struct PriorityFeeTierCache {
     /// 各档位的费用值（micro-lamports per CU）
-    pub economy: u64,      // P25
-    pub standard: u64,     // P50
-    pub priority: u64,     // P75
-    pub express: u64,      // P90
-    pub lightning: u64,    // P95
+    pub economy: u64, // P25
+    pub standard: u64,  // P50
+    pub priority: u64,  // P75
+    pub express: u64,   // P90
+    pub lightning: u64, // P95
     /// 缓存更新时间
     pub updated_at: Instant,
     /// 数据有效性
@@ -205,10 +203,10 @@ pub struct ComputeBudgetConfig {
 impl Default for ComputeBudgetConfig {
     fn default() -> Self {
         Self {
-            base_priority_fee: 10000,       // 基础10k micro-lamports/CU
-            max_priority_fee: 100000000,    // 最大100M micro-lamports/CU (0.1 SOL/CU)
-            fee_refresh_interval: 30,       // 每30秒获取一次
-            fee_history_duration: 300,      // 保留5分钟历史
+            base_priority_fee: 10000,    // 基础10k micro-lamports/CU
+            max_priority_fee: 100000000, // 最大100M micro-lamports/CU (0.1 SOL/CU)
+            fee_refresh_interval: 30,    // 每30秒获取一次
+            fee_history_duration: 300,   // 保留5分钟历史
             pumpfun_buy_cu: PUMPFUN_BUY_CU,
             pumpfun_sell_cu: PUMPFUN_SELL_CU,
             buy_fee_tiers: FeeTiers {
@@ -237,8 +235,9 @@ impl ComputeBudgetConfig {
     pub fn from_config_file(config: ComputeBudgetConfigFromFile) -> Result<Self, String> {
         let buy_default_tier = ComputeBudgetTier::from_str(&config.defaults.buy_default_tier)?;
         let sell_default_tier = ComputeBudgetTier::from_str(&config.defaults.sell_default_tier)?;
-        let emergency_sell_tier = ComputeBudgetTier::from_str(&config.defaults.emergency_sell_tier)?;
-        
+        let emergency_sell_tier =
+            ComputeBudgetTier::from_str(&config.defaults.emergency_sell_tier)?;
+
         Ok(Self {
             base_priority_fee: config.base_priority_fee,
             max_priority_fee: config.max_priority_fee,
@@ -336,7 +335,9 @@ impl DynamicComputeBudgetManager {
     }
 
     /// 启动自动费用获取任务
-    pub async fn start_fee_monitoring(&self) -> Result<(), crate::executor::errors::ExecutionError> {
+    pub async fn start_fee_monitoring(
+        &self,
+    ) -> Result<(), crate::executor::errors::ExecutionError> {
         let mut task_running = self.fee_task_running.lock().unwrap();
         if *task_running {
             info!("📊 费用监控任务已在运行");
@@ -355,12 +356,15 @@ impl DynamicComputeBudgetManager {
 
             tokio::spawn(async move {
                 let mut interval = interval(Duration::from_secs(config.fee_refresh_interval));
-                
-                info!("🚀 启动 PumpFun 费用监控任务，间隔: {}秒", config.fee_refresh_interval);
-                
+
+                info!(
+                    "🚀 启动 PumpFun 费用监控任务，间隔: {}秒",
+                    config.fee_refresh_interval
+                );
+
                 loop {
                     interval.tick().await;
-                    
+
                     // 检查任务是否应该继续运行
                     {
                         let should_continue = *task_running.lock().unwrap();
@@ -371,30 +375,34 @@ impl DynamicComputeBudgetManager {
                     }
 
                     // 获取买入交易费用
-                    if let Ok(buy_fee) = Self::fetch_priority_fees(&client, &accounts.get_buy_accounts()).await {
+                    if let Ok(buy_fee) =
+                        Self::fetch_priority_fees(&client, &accounts.get_buy_accounts()).await
+                    {
                         let record = FeeRecord {
                             timestamp: Instant::now(),
                             fee: buy_fee,
                         };
-                        
+
                         let mut buy_hist = buy_history.lock().unwrap();
                         buy_hist.push(record);
                         Self::cleanup_old_records(&mut buy_hist, config.fee_history_duration);
-                        
+
                         debug!("💰 买入费用更新: {} micro-lamports/CU", buy_fee);
                     }
 
                     // 获取卖出交易费用
-                    if let Ok(sell_fee) = Self::fetch_priority_fees(&client, &accounts.get_sell_accounts()).await {
+                    if let Ok(sell_fee) =
+                        Self::fetch_priority_fees(&client, &accounts.get_sell_accounts()).await
+                    {
                         let record = FeeRecord {
                             timestamp: Instant::now(),
                             fee: sell_fee,
                         };
-                        
+
                         let mut sell_hist = sell_history.lock().unwrap();
                         sell_hist.push(record);
                         Self::cleanup_old_records(&mut sell_hist, config.fee_history_duration);
-                        
+
                         debug!("💰 卖出费用更新: {} micro-lamports/CU", sell_fee);
                     }
                 }
@@ -428,28 +436,33 @@ impl DynamicComputeBudgetManager {
                 }
 
                 // 计算最近费用的平均值，过滤掉0费用
-                let valid_fees: Vec<u64> = fees.iter()
+                let valid_fees: Vec<u64> = fees
+                    .iter()
                     .map(|f| f.prioritization_fee)
                     .filter(|&fee| fee > 0)
                     .collect();
-                
+
                 if valid_fees.is_empty() {
                     return Ok(10000); // 如果所有费用都是0，使用默认值
                 }
-                
+
                 let total_fee: u64 = valid_fees.iter().sum();
                 let avg_fee = total_fee / valid_fees.len() as u64;
-                
-                debug!("📈 获取到 {} 条有效费用记录，平均: {} micro-lamports/CU", 
-                       valid_fees.len(), avg_fee);
-                
+
+                debug!(
+                    "📈 获取到 {} 条有效费用记录，平均: {} micro-lamports/CU",
+                    valid_fees.len(),
+                    avg_fee
+                );
+
                 Ok(avg_fee)
-            },
+            }
             Err(e) => {
                 warn!("⚠️ 获取优先费用失败: {}", e);
-                Err(crate::executor::errors::ExecutionError::Internal(
-                    format!("Failed to fetch priority fees: {}", e)
-                ))
+                Err(crate::executor::errors::ExecutionError::Internal(format!(
+                    "Failed to fetch priority fees: {}",
+                    e
+                )))
             }
         }
     }
@@ -476,7 +489,7 @@ impl DynamicComputeBudgetManager {
                     .take(recent_count)
                     .map(|r| r.fee)
                     .collect();
-                
+
                 recent_fees.iter().sum::<u64>() / recent_fees.len() as u64
             }
         };
@@ -500,7 +513,7 @@ impl DynamicComputeBudgetManager {
                     .take(recent_count)
                     .map(|r| r.fee)
                     .collect();
-                
+
                 recent_fees.iter().sum::<u64>() / recent_fees.len() as u64
             }
         };
@@ -531,17 +544,20 @@ impl DynamicComputeBudgetManager {
         transaction_type: &str,
         fee_level: FeeLevel,
     ) -> Vec<Instruction> {
-        let compute_units = self.calculate_compute_units(instruction_count, account_count, transaction_type);
-        
+        let compute_units =
+            self.calculate_compute_units(instruction_count, account_count, transaction_type);
+
         let priority_fee = match transaction_type {
             "pumpfun_buy" => self.get_current_buy_priority_fee(fee_level),
             "pumpfun_sell" => self.get_current_sell_priority_fee(fee_level),
             _ => self.get_current_buy_priority_fee(fee_level),
         };
-        
-        info!("📊 预算配置: CU={}, 优先费={} micro-lamports/CU, 类型={}, 级别={:?}", 
-              compute_units, priority_fee, transaction_type, fee_level);
-        
+
+        info!(
+            "📊 预算配置: CU={}, 优先费={} micro-lamports/CU, 类型={}, 级别={:?}",
+            compute_units, priority_fee, transaction_type, fee_level
+        );
+
         vec![
             ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
             ComputeBudgetInstruction::set_compute_unit_price(priority_fee),
@@ -556,9 +572,7 @@ impl DynamicComputeBudgetManager {
         fee_level: FeeLevel,
         _endpoint: Option<&str>,
     ) -> Result<Vec<Instruction>, crate::executor::errors::ExecutionError> {
-        Ok(self.build_compute_budget_instructions(
-            0, 0, "pumpfun_buy", fee_level,
-        ))
+        Ok(self.build_compute_budget_instructions(0, 0, "pumpfun_buy", fee_level))
     }
 
     /// PumpFun卖出交易的预算配置
@@ -569,31 +583,29 @@ impl DynamicComputeBudgetManager {
         fee_level: FeeLevel,
         _endpoint: Option<&str>,
     ) -> Result<Vec<Instruction>, crate::executor::errors::ExecutionError> {
-        Ok(self.build_compute_budget_instructions(
-            0, 0, "pumpfun_sell", fee_level,
-        ))
+        Ok(self.build_compute_budget_instructions(0, 0, "pumpfun_sell", fee_level))
     }
 
     /// 获取费用统计信息
     pub fn get_fee_stats(&self) -> (usize, usize, Option<u64>, Option<u64>) {
         let buy_history = self.buy_fee_history.lock().unwrap();
         let sell_history = self.sell_fee_history.lock().unwrap();
-        
+
         let buy_avg = if buy_history.is_empty() {
             None
         } else {
             Some(buy_history.iter().map(|r| r.fee).sum::<u64>() / buy_history.len() as u64)
         };
-        
+
         let sell_avg = if sell_history.is_empty() {
             None
         } else {
             Some(sell_history.iter().map(|r| r.fee).sum::<u64>() / sell_history.len() as u64)
         };
-        
+
         (buy_history.len(), sell_history.len(), buy_avg, sell_avg)
     }
-    
+
     /// 根据档位获取买入交易优先费用
     pub fn get_buy_priority_fee_by_tier(&self, tier: ComputeBudgetTier) -> u64 {
         let cache = self.buy_tier_cache.lock().unwrap();
@@ -601,7 +613,7 @@ impl DynamicComputeBudgetManager {
             // 缓存无效，使用基础费用
             return self.config.base_priority_fee;
         }
-        
+
         let fee = match tier {
             ComputeBudgetTier::Economy => cache.economy,
             ComputeBudgetTier::Standard => cache.standard,
@@ -609,11 +621,11 @@ impl DynamicComputeBudgetManager {
             ComputeBudgetTier::Express => cache.express,
             ComputeBudgetTier::Lightning => cache.lightning,
         };
-        
+
         // 确保费用在合理范围内
         fee.clamp(self.config.base_priority_fee, self.config.max_priority_fee)
     }
-    
+
     /// 根据档位获取卖出交易优先费用
     pub fn get_sell_priority_fee_by_tier(&self, tier: ComputeBudgetTier) -> u64 {
         let cache = self.sell_tier_cache.lock().unwrap();
@@ -621,7 +633,7 @@ impl DynamicComputeBudgetManager {
             // 缓存无效，使用基础费用
             return self.config.base_priority_fee;
         }
-        
+
         let fee = match tier {
             ComputeBudgetTier::Economy => cache.economy,
             ComputeBudgetTier::Standard => cache.standard,
@@ -629,26 +641,26 @@ impl DynamicComputeBudgetManager {
             ComputeBudgetTier::Express => cache.express,
             ComputeBudgetTier::Lightning => cache.lightning,
         };
-        
+
         // 确保费用在合理范围内
         fee.clamp(self.config.base_priority_fee, self.config.max_priority_fee)
     }
-    
+
     /// 获取默认买入档位
     pub fn get_default_buy_tier(&self) -> ComputeBudgetTier {
         self.config.buy_default_tier
     }
-    
+
     /// 获取默认卖出档位
     pub fn get_default_sell_tier(&self) -> ComputeBudgetTier {
         self.config.sell_default_tier
     }
-    
+
     /// 获取紧急卖出档位
     pub fn get_emergency_sell_tier(&self) -> ComputeBudgetTier {
         self.config.emergency_sell_tier
     }
-    
+
     /// 构建指定档位的计算预算指令
     pub fn build_compute_budget_instructions_with_tier(
         &self,
@@ -660,29 +672,34 @@ impl DynamicComputeBudgetManager {
         } else {
             self.config.pumpfun_sell_cu
         };
-        
+
         let priority_fee = if is_buy {
             self.get_buy_priority_fee_by_tier(tier)
         } else {
             self.get_sell_priority_fee_by_tier(tier)
         };
-        
-        info!("📊 预算配置 [{}档]: CU={}, 优先费={} micro-lamports/CU, 操作={}", 
-              tier.as_str(), compute_units, priority_fee, if is_buy { "买入" } else { "卖出" });
-        
+
+        info!(
+            "📊 预算配置 [{}档]: CU={}, 优先费={} micro-lamports/CU, 操作={}",
+            tier.as_str(),
+            compute_units,
+            priority_fee,
+            if is_buy { "买入" } else { "卖出" }
+        );
+
         vec![
             ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
             ComputeBudgetInstruction::set_compute_unit_price(priority_fee),
         ]
     }
-    
+
     /// 获取缓存状态
     pub fn get_cache_status(&self) -> (bool, bool) {
         let buy_cache = self.buy_tier_cache.lock().unwrap();
         let sell_cache = self.sell_tier_cache.lock().unwrap();
         (buy_cache.is_valid, sell_cache.is_valid)
     }
-    
+
     /// 获取所有档位费用（用于调试）
     pub fn get_all_tier_fees(&self) -> (PriorityFeeTierCache, PriorityFeeTierCache) {
         let buy_cache = self.buy_tier_cache.lock().unwrap();

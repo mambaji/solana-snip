@@ -1,3 +1,3 @@
 pub mod stream;
 
-pub use stream::{LetsbonkStream, LetsbonkMetrics, extract_log_message};
+pub use stream::{extract_log_message, LetsbonkMetrics, LetsbonkStream};

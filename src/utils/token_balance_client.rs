@@ -1,17 +1,14 @@
+use crate::constant::{accounts::PUMPFUN, seeds::BONDING_CURVE_SEED};
+use crate::executor::errors::ExecutionError;
 use anyhow::Result;
-use log::{info, warn, debug};
+use base64::Engine;
+use borsh::{BorshDeserialize, BorshSerialize};
+use log::{debug, info, warn};
 use serde_json::{json, Value};
-use solana_sdk::{
-    pubkey::Pubkey,
-    signature::Signature,
-};
+use solana_sdk::{pubkey::Pubkey, signature::Signature};
 use spl_associated_token_account::get_associated_token_address;
 use std::str::FromStr;
 use tokio::time::{sleep, Duration};
-use crate::constant::{accounts::PUMPFUN, seeds::BONDING_CURVE_SEED};
-use crate::executor::errors::ExecutionError;
-use borsh::{BorshDeserialize, BorshSerialize};
-use base64::Engine;
 
 /// Bonding Curve 账户结构体 (参考 pump_fun.rs 实现)
 #[derive(Debug, BorshSerialize, BorshDeserialize)]
@@ -27,7 +24,7 @@ pub struct BondingCurveAccount {
 }
 
 /// 代币余额查询客户端 - 用于从链上获取准确的代币数量
-/// 
+///
 /// 使用 Shyft RPC API 获取交易详情和代币余额
 pub struct TokenBalanceClient {
     rpc_endpoint: String,
@@ -65,20 +62,23 @@ impl TokenBalanceClient {
         // 优先使用 SHYFT_RPC_API_KEY，如果没有则回退到 SHYFT_API_KEY
         let api_key = std::env::var("SHYFT_RPC_API_KEY")
             .or_else(|_| std::env::var("SHYFT_API_KEY"))
-            .map_err(|_| anyhow::anyhow!("SHYFT_RPC_API_KEY or SHYFT_API_KEY environment variable is required"))?;
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "SHYFT_RPC_API_KEY or SHYFT_API_KEY environment variable is required"
+                )
+            })?;
 
-        let rpc_endpoint = std::env::var("SHYFT_RPC_ENDPOINT")
-            .unwrap_or_else(|_| {
-                // 从区域配置获取端点，默认使用ny区域
-                std::env::var("SHYFT_RPC_REGION_NY")
-                    .unwrap_or_else(|_| "https://rpc.ny.shyft.to".to_string())
-            });
+        let rpc_endpoint = std::env::var("SHYFT_RPC_ENDPOINT").unwrap_or_else(|_| {
+            // 从区域配置获取端点，默认使用ny区域
+            std::env::var("SHYFT_RPC_REGION_NY")
+                .unwrap_or_else(|_| "https://rpc.ny.shyft.to".to_string())
+        });
 
         Ok(Self::new(rpc_endpoint, api_key))
     }
 
     /// 从交易签名获取代币余额变化
-    /// 
+    ///
     /// 这个方法分析交易前后的代币余额，计算每个账户的代币数量变化
     pub async fn get_token_balance_changes_from_transaction(
         &self,
@@ -86,24 +86,26 @@ impl TokenBalanceClient {
         target_mint: &Pubkey,
         target_owner: &Pubkey,
     ) -> Result<Option<TokenBalanceChange>> {
-        info!("🔍 查询交易代币余额变化: 签名={}, 代币={}, 所有者={}", 
-            signature, target_mint, target_owner);
+        info!(
+            "🔍 查询交易代币余额变化: 签名={}, 代币={}, 所有者={}",
+            signature, target_mint, target_owner
+        );
 
         // 获取交易详情，包括代币余额变化
         let transaction_details = self.get_transaction_with_retries(signature, 3).await?;
 
         // 解析代币余额变化
-        let balance_change = self.parse_token_balance_changes(
-            &transaction_details,
-            target_mint,
-            target_owner,
-        ).await?;
+        let balance_change = self
+            .parse_token_balance_changes(&transaction_details, target_mint, target_owner)
+            .await?;
 
         if let Some(change) = &balance_change {
-            info!("✅ 代币余额变化: {} tokens ({}→{})", 
-                change.amount_changed.abs(), 
-                change.amount_before, 
-                change.amount_after);
+            info!(
+                "✅ 代币余额变化: {} tokens ({}→{})",
+                change.amount_changed.abs(),
+                change.amount_before,
+                change.amount_after
+            );
         } else {
             warn!("⚠️ 未找到目标代币的余额变化");
         }
@@ -112,13 +114,12 @@ impl TokenBalanceClient {
     }
 
     /// 获取用户特定代币的当前余额 (通过ATA地址直接查询)
-    pub async fn get_token_balance_by_ata(
-        &self,
-        owner: &Pubkey,
-        mint: &Pubkey,
-    ) -> Result<u64> {
+    pub async fn get_token_balance_by_ata(&self, owner: &Pubkey, mint: &Pubkey) -> Result<u64> {
         let ata = get_associated_token_address(owner, mint);
-        info!("🔍 查询ATA余额: ATA={}, 所有者={}, 代币={}", ata, owner, mint);
+        info!(
+            "🔍 查询ATA余额: ATA={}, 所有者={}, 代币={}",
+            ata, owner, mint
+        );
 
         self.get_token_account_balance(&ata).await
     }
@@ -135,7 +136,7 @@ impl TokenBalanceClient {
         });
 
         let response = self.make_rpc_request(request_body).await?;
-        
+
         if let Some(result) = response.get("result") {
             info!("🔍 代币账户余额: {}", result);
             if let Some(value) = result.get("value") {
@@ -143,7 +144,10 @@ impl TokenBalanceClient {
                 if let Some(amount_str) = value.get("amount").and_then(|a| a.as_str()) {
                     let amount = amount_str.parse::<u64>().unwrap_or(0);
                     // 同时记录UI友好的数量用于日志
-                    let ui_amount = value.get("uiAmount").and_then(|a| a.as_f64()).unwrap_or(0.0);
+                    let ui_amount = value
+                        .get("uiAmount")
+                        .and_then(|a| a.as_f64())
+                        .unwrap_or(0.0);
                     info!("✅ 代币账户余额: {} tokens (UI显示: {})", amount, ui_amount);
                     return Ok(amount);
                 }
@@ -154,11 +158,7 @@ impl TokenBalanceClient {
         info!("ℹ️ 代币账户不存在，余额为0");
         Ok(0)
     }
-    pub async fn get_token_balance(
-        &self,
-        owner: &Pubkey,
-        mint: &Pubkey,
-    ) -> Result<u64> {
+    pub async fn get_token_balance(&self, owner: &Pubkey, mint: &Pubkey) -> Result<u64> {
         info!("🔍 查询代币余额: 所有者={}, 代币={}", owner, mint);
 
         let request_body = json!({
@@ -177,21 +177,22 @@ impl TokenBalanceClient {
         });
 
         let response = self.make_rpc_request(request_body).await?;
-        
+
         if let Some(result) = response.get("result") {
             if let Some(value) = result.get("value").and_then(|v| v.as_array()) {
                 if let Some(account) = value.first() {
-                    if let Some(account_info) = account.get("account")
+                    if let Some(account_info) = account
+                        .get("account")
                         .and_then(|a| a.get("data"))
                         .and_then(|d| d.get("parsed"))
                         .and_then(|p| p.get("info"))
                     {
-                        if let Some(amount_str) = account_info.get("tokenAmount")
+                        if let Some(amount_str) = account_info
+                            .get("tokenAmount")
                             .and_then(|ta| ta.get("amount"))
                             .and_then(|a| a.as_str())
                         {
-                            let amount = amount_str.parse::<u64>()
-                                .unwrap_or(0);
+                            let amount = amount_str.parse::<u64>().unwrap_or(0);
                             info!("✅ 查询到代币余额: {} tokens", amount);
                             return Ok(amount);
                         }
@@ -215,7 +216,7 @@ impl TokenBalanceClient {
 
         while attempts < max_retries {
             attempts += 1;
-            
+
             match self.get_transaction(signature).await {
                 Ok(transaction) => {
                     info!("✅ 获取交易详情成功 (第{}次尝试)", attempts);
@@ -224,7 +225,7 @@ impl TokenBalanceClient {
                 Err(e) => {
                     warn!("⚠️ 获取交易详情失败 (第{}次尝试): {}", attempts, e);
                     last_error = Some(e);
-                    
+
                     if attempts < max_retries {
                         let delay = Duration::from_millis(1000 * attempts as u64);
                         debug!("等待 {}ms 后重试...", delay.as_millis());
@@ -253,7 +254,7 @@ impl TokenBalanceClient {
         });
 
         let response = self.make_rpc_request(request_body).await?;
-        
+
         if let Some(result) = response.get("result") {
             if result.is_null() {
                 return Err(anyhow::anyhow!("交易未找到或尚未确认"));
@@ -274,16 +275,22 @@ impl TokenBalanceClient {
         target_owner: &Pubkey,
     ) -> Result<Option<TokenBalanceChange>> {
         // 获取交易前后的代币余额
-        let pre_balances = transaction.get("meta")
+        let pre_balances = transaction
+            .get("meta")
             .and_then(|m| m.get("preTokenBalances"))
             .and_then(|b| b.as_array());
 
-        let post_balances = transaction.get("meta")
+        let post_balances = transaction
+            .get("meta")
             .and_then(|m| m.get("postTokenBalances"))
             .and_then(|b| b.as_array());
 
         if let (Some(pre_balances), Some(post_balances)) = (pre_balances, post_balances) {
-            debug!("📊 分析代币余额变化: pre={}, post={}", pre_balances.len(), post_balances.len());
+            debug!(
+                "📊 分析代币余额变化: pre={}, post={}",
+                pre_balances.len(),
+                post_balances.len()
+            );
 
             // 查找目标代币和所有者的余额变化
             let mut pre_amount = 0u64;
@@ -295,12 +302,14 @@ impl TokenBalanceClient {
                 if let (Some(mint_str), Some(owner_str), Some(amount_str)) = (
                     balance.get("mint").and_then(|m| m.as_str()),
                     balance.get("owner").and_then(|o| o.as_str()),
-                    balance.get("uiTokenAmount").and_then(|a| a.get("amount")).and_then(|amt| amt.as_str())
+                    balance
+                        .get("uiTokenAmount")
+                        .and_then(|a| a.get("amount"))
+                        .and_then(|amt| amt.as_str()),
                 ) {
-                    if let (Ok(mint), Ok(owner)) = (
-                        Pubkey::from_str(mint_str),
-                        Pubkey::from_str(owner_str)
-                    ) {
+                    if let (Ok(mint), Ok(owner)) =
+                        (Pubkey::from_str(mint_str), Pubkey::from_str(owner_str))
+                    {
                         if mint == *target_mint && owner == *target_owner {
                             pre_amount = amount_str.parse().unwrap_or(0);
                             found_target = true;
@@ -315,12 +324,14 @@ impl TokenBalanceClient {
                 if let (Some(mint_str), Some(owner_str), Some(amount_str)) = (
                     balance.get("mint").and_then(|m| m.as_str()),
                     balance.get("owner").and_then(|o| o.as_str()),
-                    balance.get("uiTokenAmount").and_then(|a| a.get("amount")).and_then(|amt| amt.as_str())
+                    balance
+                        .get("uiTokenAmount")
+                        .and_then(|a| a.get("amount"))
+                        .and_then(|amt| amt.as_str()),
                 ) {
-                    if let (Ok(mint), Ok(owner)) = (
-                        Pubkey::from_str(mint_str),
-                        Pubkey::from_str(owner_str)
-                    ) {
+                    if let (Ok(mint), Ok(owner)) =
+                        (Pubkey::from_str(mint_str), Pubkey::from_str(owner_str))
+                    {
                         if mint == *target_mint && owner == *target_owner {
                             post_amount = amount_str.parse().unwrap_or(0);
                             found_target = true;
@@ -347,12 +358,16 @@ impl TokenBalanceClient {
 
     /// 🆕 使make_rpc_request方法公开，以便测试使用
     pub async fn make_rpc_request(&self, request_body: Value) -> Result<Value> {
-        debug!("📡 发送RPC请求: {}", serde_json::to_string_pretty(&request_body)?);
+        debug!(
+            "📡 发送RPC请求: {}",
+            serde_json::to_string_pretty(&request_body)?
+        );
 
         // 构建带API密钥的URL
         let url_with_key = format!("{}?api_key={}", self.rpc_endpoint, self.api_key);
 
-        let response = self.client
+        let response = self
+            .client
             .post(url_with_key)
             .header("Content-Type", "application/json")
             .json(&request_body)
@@ -366,7 +381,11 @@ impl TokenBalanceClient {
         debug!("📡 RPC响应内容: {}", response_text);
 
         if !status.is_success() {
-            return Err(anyhow::anyhow!("RPC请求失败: {} - {}", status, response_text));
+            return Err(anyhow::anyhow!(
+                "RPC请求失败: {} - {}",
+                status,
+                response_text
+            ));
         }
 
         let json_response: Value = serde_json::from_str(&response_text)?;
@@ -374,7 +393,7 @@ impl TokenBalanceClient {
     }
 
     /// 从买入交易获取实际获得的代币数量
-    /// 
+    ///
     /// 这是一个便利方法，专门用于买入交易后获取代币数量
     pub async fn get_tokens_acquired_from_buy_transaction(
         &self,
@@ -382,12 +401,15 @@ impl TokenBalanceClient {
         mint: &Pubkey,
         buyer: &Pubkey,
     ) -> Result<u64> {
-        info!("💰 获取买入交易的代币数量: 签名={}, 代币={}, 买方={}", 
-            signature, mint, buyer);
-
-        if let Some(balance_change) = self.get_token_balance_changes_from_transaction(
+        info!(
+            "💰 获取买入交易的代币数量: 签名={}, 代币={}, 买方={}",
             signature, mint, buyer
-        ).await? {
+        );
+
+        if let Some(balance_change) = self
+            .get_token_balance_changes_from_transaction(signature, mint, buyer)
+            .await?
+        {
             if balance_change.amount_changed > 0 {
                 let tokens_acquired = balance_change.amount_changed as u64;
                 info!("✅ 买入获得代币: {} tokens", tokens_acquired);
@@ -403,13 +425,11 @@ impl TokenBalanceClient {
     /// 验证 bonding curve 账户是否已初始化 (改进的版本)
     pub async fn validate_bonding_curve_exists(&self, mint: &Pubkey) -> Result<(), ExecutionError> {
         // 推导 bonding curve 地址 (使用正确的种子)
-        let (bonding_curve, _) = Pubkey::find_program_address(
-            &[BONDING_CURVE_SEED, mint.as_ref()],
-            &PUMPFUN,
-        );
-        
+        let (bonding_curve, _) =
+            Pubkey::find_program_address(&[BONDING_CURVE_SEED, mint.as_ref()], &PUMPFUN);
+
         info!("🔍 [改进版] 检查bonding curve账户: {}", bonding_curve);
-        
+
         // 通过RPC检查账户是否存在且已初始化
         let request_body = json!({
             "jsonrpc": "2.0",
@@ -423,27 +443,34 @@ impl TokenBalanceClient {
             ]
         });
 
-        let response = self.make_rpc_request(request_body).await
-            .map_err(|e| ExecutionError::ServiceUnavailable {
+        let response = self.make_rpc_request(request_body).await.map_err(|e| {
+            ExecutionError::ServiceUnavailable {
                 service: "RPC".to_string(),
                 reason: format!("Failed to check bonding curve account: {}", e),
-            })?;
-        
+            }
+        })?;
+
         if let Some(account_info) = response.get("result").and_then(|v| v.get("value")) {
             if account_info.is_null() {
-                return Err(ExecutionError::InvalidParams(
-                    format!("❌ Bonding curve账户不存在，代币可能尚未创建: {}", mint)
-                ));
+                return Err(ExecutionError::InvalidParams(format!(
+                    "❌ Bonding curve账户不存在，代币可能尚未创建: {}",
+                    mint
+                )));
             }
-            
+
             // 检查账户数据是否为空
-            if let Some(data_b64) = account_info.get("data").and_then(|d| d.get(0)).and_then(|d| d.as_str()) {
+            if let Some(data_b64) = account_info
+                .get("data")
+                .and_then(|d| d.get(0))
+                .and_then(|d| d.as_str())
+            {
                 if data_b64.is_empty() {
-                    return Err(ExecutionError::InvalidParams(
-                        format!("❌ Bonding curve账户未初始化，数据为空: {}", mint)
-                    ));
+                    return Err(ExecutionError::InvalidParams(format!(
+                        "❌ Bonding curve账户未初始化，数据为空: {}",
+                        mint
+                    )));
                 }
-                
+
                 // 尝试解码和反序列化数据以验证它是有效的 bonding curve 账户
                 if let Ok(data_bytes) = base64::prelude::BASE64_STANDARD.decode(data_b64) {
                     match borsh::from_slice::<BondingCurveAccount>(&data_bytes) {
@@ -461,14 +488,16 @@ impl TokenBalanceClient {
                         }
                     }
                 } else {
-                    return Err(ExecutionError::InvalidParams(
-                        format!("❌ Bonding curve账户数据格式错误: {}", mint)
-                    ));
+                    return Err(ExecutionError::InvalidParams(format!(
+                        "❌ Bonding curve账户数据格式错误: {}",
+                        mint
+                    )));
                 }
             } else {
-                return Err(ExecutionError::InvalidParams(
-                    format!("❌ Bonding curve账户数据不可用: {}", mint)
-                ));
+                return Err(ExecutionError::InvalidParams(format!(
+                    "❌ Bonding curve账户数据不可用: {}",
+                    mint
+                )));
             }
         } else if let Some(error) = response.get("error") {
             Err(ExecutionError::ServiceUnavailable {
@@ -491,28 +520,32 @@ impl TokenBalanceClient {
         retry_delay_ms: u64,
     ) -> Result<(), ExecutionError> {
         let mut attempts = 0;
-        
+
         while attempts < max_retries {
             match self.validate_bonding_curve_exists(mint).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     attempts += 1;
-                    
+
                     if attempts >= max_retries {
                         return Err(e);
                     }
-                    
-                    warn!("❌ Bonding curve验证失败 (尝试 {}/{}): {}", attempts, max_retries, e);
+
+                    warn!(
+                        "❌ Bonding curve验证失败 (尝试 {}/{}): {}",
+                        attempts, max_retries, e
+                    );
                     warn!("⏰ 等待 {}ms 后重试...", retry_delay_ms);
-                    
+
                     sleep(Duration::from_millis(retry_delay_ms)).await;
                 }
             }
         }
-        
-        Err(ExecutionError::InvalidParams(
-            format!("❌ 经过{}次重试后，bonding curve仍不可用: {}", max_retries, mint)
-        ))
+
+        Err(ExecutionError::InvalidParams(format!(
+            "❌ 经过{}次重试后，bonding curve仍不可用: {}",
+            max_retries, mint
+        )))
     }
 }
 
@@ -572,16 +605,17 @@ mod tests {
         if let Some(meta) = transaction_details.get("meta") {
             if let Some(post_balances) = meta.get("postTokenBalances").and_then(|b| b.as_array()) {
                 println!("发现 {} 个代币余额记录:", post_balances.len());
-                
+
                 for (i, balance) in post_balances.iter().enumerate() {
                     if let (Some(mint_str), Some(owner_str)) = (
                         balance.get("mint").and_then(|m| m.as_str()),
-                        balance.get("owner").and_then(|o| o.as_str())
+                        balance.get("owner").and_then(|o| o.as_str()),
                     ) {
                         println!("  {}. 代币: {} | 所有者: {}", i + 1, mint_str, owner_str);
-                        
+
                         // 如果有金额信息，也显示
-                        if let Some(amount) = balance.get("uiTokenAmount")
+                        if let Some(amount) = balance
+                            .get("uiTokenAmount")
                             .and_then(|a| a.get("amount"))
                             .and_then(|amt| amt.as_str())
                         {
@@ -594,7 +628,7 @@ mod tests {
                 if let Some(first_balance) = post_balances.first() {
                     if let (Some(mint_str), Some(owner_str)) = (
                         first_balance.get("mint").and_then(|m| m.as_str()),
-                        first_balance.get("owner").and_then(|o| o.as_str())
+                        first_balance.get("owner").and_then(|o| o.as_str()),
                     ) {
                         println!("\n=== 步骤3: 测试代币余额变化查询 ===");
                         println!("使用第一个代币进行测试:");
@@ -618,11 +652,14 @@ mod tests {
                         };
 
                         // 测试获取代币余额变化
-                        match client.get_token_balance_changes_from_transaction(
-                            &signature,
-                            &target_mint,
-                            &target_owner,
-                        ).await {
+                        match client
+                            .get_token_balance_changes_from_transaction(
+                                &signature,
+                                &target_mint,
+                                &target_owner,
+                            )
+                            .await
+                        {
                             Ok(Some(balance_change)) => {
                                 println!("✅ 成功获取代币余额变化:");
                                 println!("   代币: {}", balance_change.mint);
@@ -630,7 +667,7 @@ mod tests {
                                 println!("   交易前余额: {} tokens", balance_change.amount_before);
                                 println!("   交易后余额: {} tokens", balance_change.amount_after);
                                 println!("   变化量: {} tokens", balance_change.amount_changed);
-                                
+
                                 if balance_change.amount_changed > 0 {
                                     println!("   📈 代币余额增加 (买入操作)");
                                 } else if balance_change.amount_changed < 0 {
@@ -660,7 +697,10 @@ mod tests {
 
                         // 测试通过ATA查询余额
                         println!("\n=== 步骤5: 测试ATA代币余额查询 ===");
-                        match client.get_token_balance_by_ata(&target_owner, &target_mint).await {
+                        match client
+                            .get_token_balance_by_ata(&target_owner, &target_mint)
+                            .await
+                        {
                             Ok(ata_balance) => {
                                 println!("✅ ATA代币余额: {} tokens", ata_balance);
                             }
@@ -721,23 +761,33 @@ mod tests {
         // 从交易中找到可能的买入信息
         if let Some(meta) = transaction_details.get("meta") {
             if let Some(post_balances) = meta.get("postTokenBalances").and_then(|b| b.as_array()) {
-                if let Some(pre_balances) = meta.get("preTokenBalances").and_then(|b| b.as_array()) {
+                if let Some(pre_balances) = meta.get("preTokenBalances").and_then(|b| b.as_array())
+                {
                     // 查找余额增加的账户 (可能是买方)
                     for post_balance in post_balances {
                         if let (Some(mint_str), Some(owner_str), Some(post_amount_str)) = (
                             post_balance.get("mint").and_then(|m| m.as_str()),
                             post_balance.get("owner").and_then(|o| o.as_str()),
-                            post_balance.get("uiTokenAmount").and_then(|a| a.get("amount")).and_then(|amt| amt.as_str())
+                            post_balance
+                                .get("uiTokenAmount")
+                                .and_then(|a| a.get("amount"))
+                                .and_then(|amt| amt.as_str()),
                         ) {
                             let post_amount: u64 = post_amount_str.parse().unwrap_or(0);
-                            
+
                             // 查找对应的pre balance
-                            let pre_amount = pre_balances.iter()
+                            let pre_amount = pre_balances
+                                .iter()
                                 .find(|pre| {
-                                    pre.get("mint").and_then(|m| m.as_str()) == Some(mint_str) &&
-                                    pre.get("owner").and_then(|o| o.as_str()) == Some(owner_str)
+                                    pre.get("mint").and_then(|m| m.as_str()) == Some(mint_str)
+                                        && pre.get("owner").and_then(|o| o.as_str())
+                                            == Some(owner_str)
                                 })
-                                .and_then(|pre| pre.get("uiTokenAmount").and_then(|a| a.get("amount")).and_then(|amt| amt.as_str()))
+                                .and_then(|pre| {
+                                    pre.get("uiTokenAmount")
+                                        .and_then(|a| a.get("amount"))
+                                        .and_then(|amt| amt.as_str())
+                                })
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
 
@@ -759,7 +809,12 @@ mod tests {
                                 };
 
                                 // 测试专门的买入交易代币获取方法
-                                match client.get_tokens_acquired_from_buy_transaction(&signature, &mint, &buyer).await {
+                                match client
+                                    .get_tokens_acquired_from_buy_transaction(
+                                        &signature, &mint, &buyer,
+                                    )
+                                    .await
+                                {
                                     Ok(tokens_acquired) => {
                                         println!("✅ 买入交易代币数量: {} tokens", tokens_acquired);
                                         assert_eq!(tokens_acquired, post_amount - pre_amount);
@@ -797,7 +852,7 @@ mod tests {
         };
 
         println!("🔍 测试指定代币账户余额查询");
-        
+
         // 测试目标账户
         let test_account_str = "893AbbfPCHShb1SsAnMB6k4nBtroYZbWYNfVVxyX52f6";
         let test_account = match Pubkey::from_str(test_account_str) {
@@ -809,7 +864,7 @@ mod tests {
         };
 
         println!("测试账户: {}", test_account);
-        
+
         // 测试 get_token_account_balance 方法
         match client.get_token_account_balance(&test_account).await {
             Ok(balance) => {
@@ -854,11 +909,16 @@ mod tests {
                         if let Some(owner) = account_info.get("owner").and_then(|o| o.as_str()) {
                             println!("   所有者程序: {}", owner);
                         }
-                        if let Some(data) = account_info.get("data").and_then(|d| d.get(0)).and_then(|d| d.as_str()) {
+                        if let Some(data) = account_info
+                            .get("data")
+                            .and_then(|d| d.get(0))
+                            .and_then(|d| d.as_str())
+                        {
                             if data.is_empty() {
                                 println!("   账户数据: 空");
                             } else {
-                                println!("   账户数据长度: {} bytes", data.len() * 3 / 4); // base64 解码后的大致长度
+                                println!("   账户数据长度: {} bytes", data.len() * 3 / 4);
+                                // base64 解码后的大致长度
                             }
                         }
                     }
@@ -904,8 +964,11 @@ mod tests {
         // 测试不存在的代币账户
         let random_mint = Pubkey::new_unique();
         let random_owner = Pubkey::new_unique();
-        println!("测试不存在的代币账户: mint={}, owner={}", random_mint, random_owner);
-        
+        println!(
+            "测试不存在的代币账户: mint={}, owner={}",
+            random_mint, random_owner
+        );
+
         match client.get_token_balance(&random_owner, &random_mint).await {
             Ok(balance) => {
                 println!("✅ 不存在的账户余额: {} (应该为0)", balance);

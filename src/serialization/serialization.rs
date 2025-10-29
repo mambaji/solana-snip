@@ -29,7 +29,10 @@ where
 }
 
 /// 序列化可选Vec<u8>为可选base64字符串
-pub fn serialize_option_bytes_as_base64<S>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+pub fn serialize_option_bytes_as_base64<S>(
+    bytes: &Option<Vec<u8>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -40,7 +43,10 @@ where
 }
 
 /// 序列化签名为字符串
-pub fn serialize_signature<S>(signature: &solana_sdk::signature::Signature, serializer: S) -> Result<S::Ok, S::Error>
+pub fn serialize_signature<S>(
+    signature: &solana_sdk::signature::Signature,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -48,7 +54,10 @@ where
 }
 
 /// 序列化可选签名为可选字符串
-pub fn serialize_option_signature<S>(signature: &Option<solana_sdk::signature::Signature>, serializer: S) -> Result<S::Ok, S::Error>
+pub fn serialize_option_signature<S>(
+    signature: &Option<solana_sdk::signature::Signature>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -67,7 +76,10 @@ where
 }
 
 /// 序列化可选Hash为可选字符串
-pub fn serialize_option_hash<S>(hash: &Option<solana_sdk::hash::Hash>, serializer: S) -> Result<S::Ok, S::Error>
+pub fn serialize_option_hash<S>(
+    hash: &Option<solana_sdk::hash::Hash>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -114,7 +126,7 @@ mod tests {
         let bytes = vec![0x48, 0x65, 0x6c, 0x6c, 0x6f]; // "Hello"
         let hex = bytes_to_hex(&bytes);
         assert_eq!(hex, "48656c6c6f");
-        
+
         let decoded = hex_to_bytes(&hex).unwrap();
         assert_eq!(decoded, bytes);
     }
